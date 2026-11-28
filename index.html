@@ -32,7 +32,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3638</title>
+  <title>MoArt ver3639</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -29035,6 +29035,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3639, items: [{ja:"連続するレイヤーT.U/T.Bの撮影メモを表にまとめます。",ko:"연속 레이어 T.U/T.B 촬영 메모를 표로 정리합니다.",en:"Group continuous layer T.U/T.B instructions in a shooting memo grid.",zh:"将连续的图层T.U/T.B指示归入摄影备注表。"}] },
       { ver: 3635, items: [{ja:"シルエット補正のブラシとなげなわで、領域の指定と直接修正を切り替えられます。",ko:"실루엣 붓과 올가미에서 영역 유도와 직접 보정을 전환할 수 있습니다.",en:"Switch between guided and direct silhouette edits with the brush or lasso.",zh:"轮廓画笔和套索可切换区域引导与直接修正。"}] },
       { ver: 3631, items: [{ja:"撮影欄の文字や記号の実寸で重なりを判定します。",ko:"촬영란의 글자와 기호가 차지하는 실제 크기로 겹침을 판정합니다.",en:"Use the actual bounds of camera text and marks to avoid collisions.",zh:"根据摄影栏文字和符号的实际范围避免重叠。"}] },
       { ver: 3630, items: [{"ja":"同じセルを再び置いたコマにもシルエット修正を反映し、中割りで頭の輪郭が縮む場合を修正しました。","ko":"같은 셀을 다시 놓은 칸에도 실루엣 보정을 반영하고, 자동동화에서 머리 윤곽이 움츠러드는 경우를 고쳤습니다.","en":"Silhouette edits follow repeated exposures of a cel. Inbetween contours retain their shape when a rotation is rejected.","zh":"同一张画在不同时段共用剪影修正，并修复了部分中间画头部轮廓收缩的问题。"}] },
@@ -116697,7 +116698,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const base = Math.min(10, rowH * 0.4);
         const scale = Math.min(1, Math.max(0.4, gap / (base * 2 + 6)));
         const r = base * scale;
-        const cx = clamp(gap < 20 ? laneX : laneX + r + 10, x + r + 2, right - r - 2);
+        const cx = clamp(area.centerEndpoints || gap < 20 ? laneX : laneX + r + 10, x + r + 2, right - r - 2);
         if (Array.from(value).length === 1) {
           emit('circle', { cx, cy: mid, r, fill: '#fff', stroke: '#111', 'stroke-width': 1.1 });
           stroke(cx - r, mid - r, cx + r, mid + r, 1.1);
@@ -116811,6 +116812,90 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         pending.forEach(place);
       }
       return { rail, guide, label, bow, endpoint, polygon, shape, multiline, finish };
+    }
+
+    function timesheetShootingGrid(segments, annotations, memos) {
+      const notes = memos || [];
+      if (notes.some(m => m?.text && !m.shootingMemo && !(m.auto && !m.edited && String(m.srcKey).startsWith('cam-')))) return null;
+      const rows = new Map();
+      let operation;
+      for (const seg of segments) {
+        const match = /^(.+?)\s+(レイヤーT\.[UB])$/.exec(String(seg.text || '').trim());
+        if (!match || (operation && operation !== match[2]) || seg.from >= seg.to) return null;
+        operation = match[2];
+        const subject = match[1];
+        if (!rows.has(subject)) rows.set(subject, []);
+        rows.get(subject).push(seg);
+      }
+      if (rows.size < 2) return null;
+      const seen = new Set();
+      const result = [];
+      for (const [subject, run] of rows) {
+        run.sort((a, b) => a.from - b.from);
+        if (run.some((seg, i) => i > 0 && (run[i - 1].to !== seg.from || run[i - 1].endLabel !== seg.label))) return null;
+        const keys = [run[0].label, ...run.map(seg => seg.endLabel)].map(label => ({label, scale: annotations?.[label]}));
+        for (const key of keys) {
+          if (!/^[a-z0-9]$/i.test(key.label) || !/^\d+(?:\.\d+)?%$/.test(key.scale) || seen.has(key.label)) return null;
+          seen.add(key.label);
+        }
+        const direction = operation.endsWith('.U') ? 1 : -1;
+        if (keys.some((key, i) => i > 0 && direction * (parseFloat(key.scale) - parseFloat(keys[i - 1].scale)) < 0)) return null;
+        result.push({subject, keys});
+      }
+      const authored = notes.find(memo => memo?.shootingMemo)?.shootingMemo;
+      const heading = typeof authored?.title === 'string' ? authored.title.trim() : '';
+      const note = typeof authored?.note === 'string' ? authored.note.trim() : '';
+      if (heading.length > 44 || note.length > 80 || /[\r\n]/.test(heading + note)) return null;
+      return {operation, heading:heading || operation, note, rows:result};
+    }
+
+    function indexTimesheetShootingLanes(segments, grid) {
+      if (!grid) return;
+      const lanes = new Map();
+      grid.rows.forEach((row, i) => row.keys.forEach(key => lanes.set(key.label, i)));
+      segments.forEach(seg => { seg.lane = lanes.get(seg.label); });
+    }
+
+    function timesheetShootingGridLayout(grid, gap) {
+      if (!grid) return null;
+      const ctx = document.createElement('canvas').getContext('2d');
+      const family = 'Arial, "Yu Gothic", sans-serif';
+      const width = (value, size, weight = 600) => {
+        ctx.font = weight + ' ' + size + 'px ' + family;
+        return ctx.measureText(value).width;
+      };
+      const subjectW = Math.max(...grid.rows.map(row => width(row.subject, 17))) + 20;
+      const count = Math.max(...grid.rows.map(row => row.keys.length));
+      const scaleSize = 8.5;
+      const step = Math.max(47, ...grid.rows.flatMap(row => row.keys.map(key => width(key.scale, scaleSize, 500) + 13)));
+      const w = Math.max(subjectW + count * step, width('・' + grid.heading, 18) + 10, width(grid.note, 16) + 20);
+      const h = 29 + grid.rows.length * 37 + (grid.note ? 25 : 0);
+      const fit = Math.min(1, gap.w / w, gap.h / h);
+      if (fit < 0.82) return null;
+      return {...grid, ...gap, family, scaleSize, subjectW, step, w:w*fit, h:h*fit, fit};
+    }
+
+    function drawTimesheetShootingGrid(grid, emit) {
+      const {family, scaleSize, subjectW, step, w, h, fit} = grid;
+      const X = x => grid.x + x * fit, Y = y => grid.y + y * fit;
+      function text(value, x, y, size, fill, anchor = 'start', weight = 600) {
+        emit('text', {x:X(x), y:Y(y), fill, 'font-family':family, 'font-size':size*fit,
+          'font-weight':weight, 'text-anchor':anchor, 'dominant-baseline':'central'}, value);
+      }
+      text('・' + grid.heading, 0, 9, 18, '#111');
+      grid.rows.forEach((row, i) => {
+        const top = 32 + i * 37;
+        text(row.subject, 11, top, 17, '#111');
+        row.keys.forEach((key, k) => {
+          const x = subjectW + (k + 0.5) * step;
+          emit('circle', {cx:X(x), cy:Y(top), r:8*fit, fill:'none', stroke:'#171717', 'stroke-width':fit});
+          text(key.label, x, top, 12, '#111', 'middle');
+          text(key.scale, x, top + 14, scaleSize, '#4c565a', 'middle', 500);
+          if (k < row.keys.length - 1) text('→', x + step/2, top, 14, '#313637', 'middle', 500);
+        });
+        if (i < grid.rows.length - 1) emit('line', {x1:X(11), x2:grid.x + w, y1:Y(top + 24), y2:Y(top + 24), stroke:'#e1e4e4'});
+      });
+      if (grid.note) text('・' + grid.note, 0, h/fit - 12, 16, '#111');
     }
 
     function gengaTimesheetParseManual(raw) {
@@ -117018,6 +117103,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         cameraSeriesInfo: view.camera,
         cameraEndpointFr: view.endpointFr,
         fxMemos: view.memos,
+        shootingMemos: gt.sheetInfo?.textMemos?.[0],
         nakaSerifu: gengaSheetNakaSerifuNotes(gt)
       };
     }
@@ -119059,10 +119145,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     function renderTimesheetBlockCamera(start, xInb, cameraW, draw, camera) {
       const { TOP, NAMEH, ROWH, RED } = TIMESHEET_FORM;
       const { svg, node } = draw;
-      const { camSpans, camLaneCount, camFr, groupWhole, camLift, preview } = camera;
+      const { camSpans, camLaneCount, camFr, groupWhole, camLift, preview, shootingGrid } = camera;
       const blockEnd = start + 71, edge = f => TOP + NAMEH + (f - start) * ROWH;
       const paint = makeTimesheetCameraPainter({ x: xInb, width: cameraW, count: camLaneCount,
-        first: start, last: blockEnd, edge, preview, track: camSpans.some(s => s.to >= start && s.from <= blockEnd && cameraInstructionLines(s).length > 1) }, (type, attrs, value) => {
+        first: start, last: blockEnd, edge, preview, centerEndpoints:!!shootingGrid, track: camSpans.some(s => s.to >= start && s.from <= blockEnd && cameraInstructionLines(s).length > 1) }, (type, attrs, value) => {
           const item = node(type, attrs);
           if (type === 'text') item.textContent = value;
           return item;
@@ -119100,7 +119186,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const lb = String(labelText || '').trim();
         if (!lb) return;
         paint.guide(camMid - 8, y, camMid + 10, y, 1.6);
-        paint.endpoint(camMid, y, lb, camFr[lb], ROWH);
+        paint.endpoint(camMid, y, lb, shootingGrid ? '' : camFr[lb], ROWH);
       };
       const camLiftFrom = svg.childNodes.length;
       const groupSpan = {};
@@ -119121,7 +119207,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const gy1 = TOP + NAMEH + (g.to - start + 1) * ROWH;
         const whole = groupWhole[key];
         const globalMid = whole ? whole.from + Math.floor((whole.to - whole.from) / 2) : null;
-        const gLabel = (globalMid != null && globalMid >= g.from && globalMid <= g.to) ? g.name : '';
+        const gLabel = (globalMid != null && globalMid >= g.from && globalMid <= g.to) && !shootingGrid ? g.name : '';
         paint.bow(gx, gy0 + ROWH / 2, gy1 - ROWH / 2, ROWH, gLabel);
       });
       camSpans.forEach(function(s) {
@@ -119150,7 +119236,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         } else {
           paint.guide(camMid, yFill0, camMid, yFill1);
           if (!gengaSheetSegIsFrameLabelled(s)) {
-            const segText = gengaCamSegmentDisplayText(s.label, s.endLabel, s.text);
+            const segText = shootingGrid ? '' : gengaCamSegmentDisplayText(s.label, s.endLabel, s.text);
             const middle = (s.from + s.to) / 2;
             paint.bow(camMid, yA, yB, ROWH, middle >= from && middle <= to ? segText : '');
           }
@@ -119188,7 +119274,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       renderTimesheetPlateNames(bx, areaW, node, content);
       text(xOrig + dialogW / 2, TOP + NAMEH / 2, 'Dialog', 14, GREY);
-      text(xInb + cameraW / 2, TOP + NAMEH / 2, 'CAMERA', 14, GREY);
+      text(xInb + cameraW / 2, TOP + NAMEH / 2, camera.shootingGrid?.operation || 'CAMERA', 14, GREY);
       renderTimesheetBlockDialogue(start, xOrig, xDial, dialogW, draw, content);
       for (let r = 0; r <= 72; r++) {
         const y = TOP + NAMEH + r * ROWH;
@@ -119269,15 +119355,25 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       });
       const camFr = meta.cameraEndpointFr || Object.assign(gengaSheetCameraEndpointFr(camGt), gengaSheetLayerFxEndpointPercent(camGt));
       const layout = { areaW, dialogW, cameraW, nCol, cellW, circR: Math.min(cellW * 0.42, ROWH * 0.42, 13) };
-      const camera = { camSpans, camLaneCount, camFr, groupWhole, camLift, preview: meta.syncPlayhead === true };
+      const memoGap = { x:hx, y:hy + hh + 18, w:PAGE_W - hx*2, h:TOP - 18 - (hy + hh + 18) };
+      const shootingGrid = meta.includeWorkMemos && !meta.fxMemos?.length
+        ? timesheetShootingGridLayout(timesheetShootingGrid(camSegments, camFr, meta.shootingMemos), memoGap) : null;
+      indexTimesheetShootingLanes(camSpans, shootingGrid);
+      const camera = { camSpans, camLaneCount:shootingGrid?.rows.length || camLaneCount, camFr, groupWhole, camLift, shootingGrid, preview: meta.syncPlayhead === true };
       const content = { gt, meta, labels, glyphs, pageFrom, total, dialogSpans, dialogLaneCount, plateTags, plateEntries, memoObstacles, camera };
       for (let index = 0; index < blocks.length; index++) renderTimesheetBlock(blocks[index], layout, draw, content);
       camLift.forEach(function(el) { svg.appendChild(el); });
       renderTimesheetDurationMask(draw, blocks, dur);
       if (sheetPageIndex === 0) {
-        const memos = (meta.includeWorkMemos ? sheetCameraMemoTexts(camSegments) : []).concat(meta.fxMemos || []);
-        const gap = { x: hx, y: hy + hh + 18, w: PAGE_W - hx * 2, h: TOP - 18 - (hy + hh + 18) };
-        renderTimesheetMemos(node, memos, gap, memoObstacles);
+        if (shootingGrid) drawTimesheetShootingGrid(shootingGrid, (type, attrs, value) => { node(type, attrs).textContent = value || ''; });
+        else {
+          const memos = (meta.includeWorkMemos ? sheetCameraMemoTexts(camSegments) : []).concat(meta.fxMemos || []);
+          for (const memo of meta.shootingMemos || []) {
+            if (typeof memo?.shootingMemo?.note === 'string' && memo.shootingMemo.note.trim())
+              memos.push(sheetMemoLine(memo.shootingMemo.note.trim()));
+          }
+          renderTimesheetMemos(node, memos, memoGap, memoObstacles);
+        }
       }
       svg.__tsGeom = {
         page: sheetPageIndex,
