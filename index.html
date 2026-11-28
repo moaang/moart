@@ -32,7 +32,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3630</title>
+  <title>MoArt ver3631</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -29032,6 +29032,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3631, items: [{ja:"撮影欄の文字や記号の実寸で重なりを判定します。",ko:"촬영란의 글자와 기호가 차지하는 실제 크기로 겹침을 판정합니다.",en:"Use the actual bounds of camera text and marks to avoid collisions.",zh:"根据摄影栏文字和符号的实际范围避免重叠。"}] },
       { ver: 3630, items: [{"ja":"同じセルを再び置いたコマにもシルエット修正を反映し、中割りで頭の輪郭が縮む場合を修正しました。","ko":"같은 셀을 다시 놓은 칸에도 실루엣 보정을 반영하고, 자동동화에서 머리 윤곽이 움츠러드는 경우를 고쳤습니다.","en":"Silhouette edits follow repeated exposures of a cel. Inbetween contours retain their shape when a rotation is rejected.","zh":"同一张画在不同时段共用剪影修正，并修复了部分中间画头部轮廓收缩的问题。"}] },
       { ver: 3629, items: [{ja:"複数行の撮影指示を、欄の広さに合わせて改行し、隣の記号を避けて配置します。",ko:"여러 줄 촬영 지시는 공간에 맞춰 줄을 나누고 주변 기호를 피해 배치합니다.",en:"Wrap multiline shooting instructions to fit and place them clear of nearby marks.",zh:"多行摄影指示按栏宽换行，并避开附近的符号。"}] },
       { ver: 3628, items: [{"ja":"自動中割りで影の色を保ったまま色面を動かし、シルエットの淡い黄色の下地を不透明にします。","ko":"자동동화에서 그림자색을 유지하며 색 영역을 중간나누기하고, 실루엣의 옅은 노랑 밑색을 불투명하게 표시합니다.","en":"Inbetween shadow shapes keep their color over an opaque pale-yellow silhouette base.","zh":"自动中间画保留阴影颜色，插值阴影形状，并使用不透明的淡黄色剪影底色。"}] },
@@ -116121,7 +116122,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     const SHEET_CEL_MARKER_STROKE = 0.8;
     const SHEET_CEL_MARKER_OPACITY = 0.5;
     const SHEET_DURATION_BOUNDARY_STROKE = 3.2;
-    const SHEET_CAMERA_TEXT_SIZE = 22;
     const SHEET_COMPACT_TEXT_SCALE_X = 0.6667;
     const SHEET_HEADER_LABEL_DY = 24;
     const SHEET_HEADER_VALUE_DY = 68;
@@ -116617,121 +116617,204 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return seg.label || seg.endLabel ? [] : String(seg.text || '').split('\\n').map(s => s.trim()).filter(Boolean);
     }
 
-    function drawMultilineSheetCameraInstruction(seg, lines, area, peers, emit) {
-      const { x, width, count, first, last, edge } = area;
-      const lane = seg.lane || 0;
-      const step = count > 1 ? Math.max(0, width - 24) / (count - 1) : 0;
-      const center = x + 12 + step * lane;
-      const left = lane ? center - step / 2 : x;
-      const right = lane < count - 1 ? center + step / 2 : x + width;
-      const bracket = left + 4, textX = bracket + 9;
-      const from = Math.max(first, seg.from), to = Math.min(last, seg.to);
-      const top = edge(from), bottom = edge(to + 1);
-      const rowHeight = edge(from + 1) - top;
-      const y0 = top + rowHeight / 2, y1 = bottom - (bottom - edge(to)) / 2;
-      const mid = (y0 + y1) / 2, availableWidth = right - textX - 2;
-      const family = 'Arial, "Yu Gothic", sans-serif', weight = 600, maxSize = 16;
-      const ctx = document.createElement('canvas').getContext('2d');
-      const font = size => { ctx.font = weight + ' ' + size + 'px ' + family; };
-      const measure = text => {
+    function makeTimesheetCameraPainter(area, emit) {
+      const { x, width, count, first, last, edge, preview, track } = area;
+      const right = x + width, family = 'Arial, "Yu Gothic", sans-serif', weight = 600;
+      let ctx;
+      const occupied = [], pending = [], measures = new Map();
+      const gap = count > 1 ? Math.max(0, width - 24) / (count - 1) : width - 12;
+      const rail = lane => x + 12 + (count > 1 ? gap * (lane || 0) : 0);
+      const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
+
+      function measure(text, size) {
+        const key = size + ':' + text;
+        if (measures.has(key)) return measures.get(key);
+        ctx ||= document.createElement('canvas').getContext('2d');
+        ctx.font = weight + ' ' + size + 'px ' + family;
         const m = ctx.measureText(text);
-        return { text, left: Math.max(0, m.actualBoundingBoxLeft), right: Math.max(m.width, m.actualBoundingBoxRight),
-          up: Math.max(0, m.actualBoundingBoxAscent), down: Math.max(0, m.actualBoundingBoxDescent) };
-      };
-      const spanWidth = (box, scale = 1) => (box.left + box.right) * scale + 4;
-      font(maxSize);
-      const layouts = [lines];
-      const words = lines[0].includes('→') ? [] : lines[0].split(/\s+/);
-      if (words.length > 1) {
-        let best = Infinity, heading;
-        for (let i = 1; i < words.length; i++) {
-          const split = [words.slice(0, i).join(' '), words.slice(i).join(' ')];
-          const w = Math.max(...split.map(text => spanWidth(measure(text))));
-          if (w < best) { best = w; heading = split; }
-        }
-        layouts.push(heading.concat(lines.slice(1)));
+        const box = { text, size, advance: m.width, left: -m.actualBoundingBoxLeft - 2,
+          right: m.actualBoundingBoxRight + 2, up: m.actualBoundingBoxAscent, down: m.actualBoundingBoxDescent };
+        measures.set(key, box);
+        return box;
       }
-      const options = layouts.map(rows => ({ rows, fullWidth: Math.max(...rows.map(text => spanWidth(measure(text)))) }));
-      const blocked = (area.seriesMarks || []).filter(mark => mark.lane !== lane)
-        .map(mark => [mark.y - rowHeight * 1.5, mark.y + rowHeight * 1.5]);
-      const reserve = f => {
-        if (f >= first - 1 && f <= last + 1) blocked.push([edge(f) - rowHeight, edge(f) + rowHeight * 2]);
-      };
-      for (const peer of peers) {
-        if (peer === seg || (peer.lane || 0) === lane || peer.to < from || peer.from > to) continue;
-        if (cameraInstructionLines(peer).length <= 1) {
-          if (peer.label || peer.previewStyle) reserve(peer.from);
-          if (peer.endLabel) reserve(peer.to);
-          if (peer.text) {
-            reserve(Math.floor((peer.from + peer.to) / 2));
-            reserve(Math.floor((Math.max(first, peer.from) + Math.min(last, peer.to)) / 2));
-          }
-        }
+      function characters(m, at, middle, scale = 1) {
+        const h = m.up + m.down + 2;
+        return { m, at, middle, scale, left: at + m.left * scale, right: at + m.right * scale,
+          top: middle - h / 2, bottom: middle + h / 2 };
       }
-      blocked.sort((a, b) => a[0] - b[0]);
-      const fit = scale => {
-        let choice = null;
-        const tryGap = (start, end) => {
-          if (end <= start) return;
-          for (const { rows, fullWidth } of options) {
-            let size = Math.min(maxSize, (availableWidth - 4) * maxSize / Math.max(1, (fullWidth - 4) * scale),
-              (end - start) / (1.25 * rows.length));
-            for (; size >= 7; size -= 0.5) {
-              font(size);
-              const boxes = rows.map(measure), w = Math.max(...boxes.map(b => spanWidth(b, scale)));
-              const lineHeight = Math.max(...boxes.map(b => b.up + b.down + 2));
-              const spacing = Math.max(size * 1.25, lineHeight), h = spacing * (rows.length - 1) + lineHeight;
-              if (w > availableWidth || h > end - start) continue;
-              const y = Math.max(start + h / 2, Math.min(end - h / 2, mid));
-              const offset = Math.abs(y - mid);
-              if (!choice || size > choice.size || (size === choice.size && (w < choice.width * 0.8 ||
-                (w <= choice.width && offset < choice.offset)))) {
-                choice = { size, boxes, width: w, y, spacing, offset, scale };
-              }
-              break;
-            }
-          }
-        };
-        let start = top;
-        for (const [a, b] of blocked) {
-          if (a >= bottom) break;
-          if (b <= start) continue;
-          tryGap(start, a);
-          start = Math.max(start, b);
-        }
-        tryGap(start, bottom);
-        return choice;
-      };
-      let layout = fit(1);
-      if (!layout || layout.size < 10) {
-        const condensed = fit(0.85);
-        if (condensed && (!layout || condensed.size > layout.size)) layout = condensed;
+      function print(box, fill, edit, backing = true) {
+        const { m, at, middle, scale, left, right, top, bottom } = box;
+        if (backing) emit('rect', { x: left, y: top, width: right - left, height: bottom - top,
+          fill: '#fff', 'fill-opacity': 0.5, 'pointer-events': 'none' });
+        const attrs = { x: at, y: middle + (m.up - m.down) / 2, fill, 'font-family': family,
+          'font-size': m.size, 'font-weight': weight, 'dominant-baseline': 'alphabetic' };
+        if (scale !== 1) attrs.transform = 'translate(' + at + ' 0) scale(' + scale + ' 1) translate(' + (-at) + ' 0)';
+        emit('text', attrs, m.text, edit);
+        if (track) occupied.push(box);
       }
-      const warning = !layout && '撮影指示が重なっています / Camera instructions overlap: ' + lines.join(' / ');
-      if (warning && !area.preview) throw new Error(warning);
-      const firstCap = seg.from === from ? bracket + 6 : bracket, lastCap = seg.to === to ? bracket + 6 : bracket;
-      emit('path', { d: 'M' + firstCap + ' ' + y0 + 'H' + bracket + 'V' + y1 + 'H' + lastCap,
-        fill: 'none', stroke: '#111', 'stroke-width': 1.5 });
-      if (warning) {
-        const item = emit('text', { x: bracket + 2, y: mid, fill: '#a52920', 'font-size': 12,
-          'dominant-baseline': 'central', 'aria-label': warning }, '⚠');
+      function label(value, cx, cy, size = 16, anchor = 'middle', fill = '#111', edit, backing = true) {
+        if (!value) return;
+        let m = measure(value, size);
+        const available = Math.max(1, width - 4);
+        while (m.right - m.left > available && size > 7) m = measure(value, size = Math.max(7, size - 1));
+        const scale = Math.min(1, available / (m.right - m.left));
+        const at = cx - scale * (anchor === 'middle' ? m.advance / 2 : anchor === 'end' ? m.advance : 0);
+        print(characters(m, clamp(at, x + 2 - m.left * scale, right - 2 - m.right * scale), cy, scale), fill, edit, backing);
+      }
+      function warn(x, y, value, edit) {
+        const warning = '撮影指示が重なっています / Camera instructions overlap: ' + value;
+        if (!preview) throw new Error(warning);
+        const item = emit('text', { x, y, fill: '#a52920', 'font-size': 12,
+          'dominant-baseline': 'central', 'aria-label': warning }, '⚠', edit);
         const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
         title.textContent = warning;
         item.appendChild(title);
-        return;
       }
-      const placed = layout.boxes.map((b, i) => ({ ...b,
-        y: layout.y + (i - (layout.boxes.length - 1) / 2) * layout.spacing + (b.up - b.down) / 2 }));
-      for (const b of placed) {
-        emit('rect', { x: textX - b.left * layout.scale - 2, y: b.y - b.up - 1, width: spanWidth(b, layout.scale),
-          height: b.up + b.down + 2, fill: '#fff', 'fill-opacity': 0.5, 'pointer-events': 'none' });
+      function stroke(x1, y1, x2, y2, w, owner) {
+        if (!track) return;
+        const pad = w / 2;
+        occupied.push({ left: Math.min(x1, x2) - pad, right: Math.max(x1, x2) + pad,
+          top: Math.min(y1, y2) - pad, bottom: Math.max(y1, y2) + pad, owner });
       }
-      for (const b of placed) {
-        const attrs = { x: textX, y: b.y, fill: '#111', 'font-family': family, 'font-size': layout.size,
-          'font-weight': weight, 'dominant-baseline': 'alphabetic' };
-        if (layout.scale !== 1) attrs.transform = 'translate(' + textX + ' 0) scale(' + layout.scale + ' 1) translate(' + (-textX) + ' 0)';
-        emit('text', attrs, b.text);
+      function guide(x1, y1, x2, y2, w = 1.1) {
+        emit('line', { x1, y1, x2, y2, stroke: '#111', 'stroke-width': w });
+        stroke(x1, y1, x2, y2, w);
       }
+      function bow(laneX, y0, y1, rowH, value, edit) {
+        if (y1 <= y0) return;
+        const span = y1 - y0 + rowH, mid = (y0 + y1) / 2;
+        const bend = Math.min(15, Math.max(5, span * 0.11), Math.max(4, gap * 0.3));
+        const clear = value ? Math.min(rowH * 0.62, span * 0.42) : 0;
+        let d = '', prev;
+        for (let i = 0; i <= 48; i++) {
+          const t = i / 48, py = y0 + (y1 - y0) * t;
+          if (py - y0 < 5 || y1 - py < 5 || (clear && Math.abs(py - mid) < clear)) { prev = null; continue; }
+          const px = laneX + 4 * bend * (1 - t) * t;
+          d += (prev ? 'L' : 'M') + px.toFixed(2) + ' ' + py.toFixed(2);
+          if (prev) stroke(prev[0], prev[1], px, py, 1);
+          prev = [px, py];
+        }
+        if (d) emit('path', { d, fill: 'none', stroke: '#111', 'stroke-width': 1, 'stroke-linecap': 'round' });
+        label(value, laneX + bend, mid, 16, 'middle', '#111', edit);
+      }
+      function endpoint(laneX, mid, value, annotation, rowH) {
+        const base = Math.min(10, rowH * 0.4);
+        const scale = Math.min(1, Math.max(0.4, gap / (base * 2 + 6)));
+        const r = base * scale;
+        const cx = clamp(gap < 20 ? laneX : laneX + r + 10, x + r + 2, right - r - 2);
+        if (Array.from(value).length === 1) {
+          emit('circle', { cx, cy: mid, r, fill: '#fff', stroke: '#111', 'stroke-width': 1.1 });
+          stroke(cx - r, mid - r, cx + r, mid + r, 1.1);
+          label(value, cx, mid, 12 * scale, 'middle', '#111', undefined, false);
+        } else label('(' + value + ')', cx, mid, 11 * scale);
+        if (annotation) {
+          const size = 7 * scale;
+          if (cx + r + measure(annotation, size).right + 3 <= right) label(annotation, cx + r + 2, mid, size, 'start');
+          else label(annotation, cx - r - 2, mid, size, 'end');
+        }
+        return { cx, r, scale };
+      }
+      function polygon(points, fill = 'rgba(31,111,235,.42)', sw = 1.4) {
+        emit('polygon', { points: points.map(p => p.join(',')).join(' '), fill, stroke: '#111',
+          'stroke-width': sw, 'pointer-events': 'none' });
+        const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+        stroke(Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys), sw);
+      }
+      function shape(kind, lane, top, height) {
+        const laneW = width / Math.max(3, count);
+        const w = Math.min(Math.max(8, width - 8), Math.max(18, Math.min(width - 10, laneW * 0.82) * (2 / 3)));
+        const x1 = clamp(rail(lane) - w / 2, x + 4, right - 4 - w), x2 = x1 + w, cx = (x1 + x2) / 2;
+        const y1 = top + 2, y2 = top + Math.max(4, height - 2), midY = (y1 + y2) / 2;
+        if (y2 <= y1 + 2) return null;
+        if (kind === 'fi') polygon([[cx, y1], [x2, y2], [x1, y2]]);
+        if (kind === 'fo') polygon([[x1, y1], [x2, y1], [cx, y2]]);
+        if (kind === 'ol') {
+          polygon([[x1, y1], [x2, y1], [cx, midY]]);
+          polygon([[cx, midY], [x2, y2], [x1, y2]]);
+        }
+        return { x1, x2, cx, y1, y2, midY };
+      }
+      function multiline(seg, lines, edit) {
+        const from = Math.max(first, seg.from), to = Math.min(last, seg.to);
+        const top = edge(from), bottom = edge(to + 1);
+        const y0 = (top + edge(from + 1)) / 2, y1 = (edge(to) + bottom) / 2;
+        const lane = seg.lane || 0, bracket = lane ? rail(lane) - gap / 2 + 4 : x + 4;
+        const firstCap = seg.from === from ? bracket + 6 : bracket, lastCap = seg.to === to ? bracket + 6 : bracket;
+        emit('path', { d: 'M' + firstCap + ' ' + y0 + 'H' + bracket + 'V' + y1 + 'H' + lastCap,
+          fill: 'none', stroke: '#111', 'stroke-width': 1.5 });
+        stroke(bracket, y0, bracket, y1, 1.5, seg);
+        stroke(bracket, y0, firstCap, y0, 1.5, seg);
+        stroke(bracket, y1, lastCap, y1, 1.5, seg);
+        pending.push({ seg, lines, edit, top, bottom, mid: (y0 + y1) / 2, bracket });
+      }
+      function nearestY(blocked, lo, hi, middle) {
+        let answer, edge = lo;
+        for (const [a, b] of blocked.sort((x1, x2) => x1[0] - x2[0])) {
+          if (b <= edge) continue;
+          if (a >= hi) break;
+          if (a >= edge) {
+            const y = clamp(middle, edge, a);
+            if (answer === undefined || Math.abs(y - middle) < Math.abs(answer - middle)) answer = y;
+          }
+          edge = b;
+        }
+        if (edge <= hi) {
+          const y = clamp(middle, edge, hi);
+          if (answer === undefined || Math.abs(y - middle) < Math.abs(answer - middle)) answer = y;
+        }
+        return answer;
+      }
+      function place({ seg, lines, edit, top, bottom, mid, bracket }) {
+        const variants = [lines], words = lines[0].includes('→') ? [] : lines[0].split(/\s+/);
+        if (words.length > 1) {
+          let least = Infinity, split;
+          for (let i = 1; i < words.length; i++) {
+            const parts = [words.slice(0, i).join(' '), words.slice(i).join(' ')];
+            const w = Math.max(...parts.map(t => { const m = measure(t, 16); return m.right - m.left; }));
+            if (w < least) { split = parts; least = w; }
+          }
+          variants.push(split.concat(lines.slice(1)));
+        }
+        let best;
+        for (let size = 16; size >= 7 && !best; size -= 0.5) {
+          for (const rows of variants) {
+            const metrics = rows.map(t => measure(t, size));
+            const step = Math.max(size * 1.25, ...metrics.map(m => m.up + m.down + 2));
+            for (const scale of (size < 10 ? [1, 0.85] : [1])) {
+              const span = Math.max(...metrics.map(m => (m.right - m.left) * scale));
+              for (const side of [1, -1]) {
+                const boxes = metrics.map((m, i) => characters(m, side === 1 ? bracket + 9 : bracket - 4 - m.right * scale,
+                  (i - (metrics.length - 1) / 2) * step, scale));
+                if (boxes.some(b => b.left < x + 1 || b.right > right - 1)) continue;
+                const lo = top - boxes[0].top, hi = bottom - boxes[boxes.length - 1].bottom;
+                if (lo > hi) continue;
+                const blocked = [];
+                for (const b of boxes) for (const o of occupied) {
+                  if (o.owner !== seg && b.left < o.right + 1 && b.right > o.left - 1) {
+                    blocked.push([o.top - b.bottom - 1, o.bottom - b.top + 1]);
+                  }
+                }
+                const at = nearestY(blocked, lo, hi, mid);
+                if (at === undefined) continue;
+                const offset = Math.abs(at - mid);
+                if (!best || scale > best.scale || (scale === best.scale &&
+                    (span < best.span * 0.8 || (span <= best.span && offset < best.offset)))) {
+                  best = { at, boxes, span, offset, scale };
+                }
+              }
+            }
+          }
+        }
+        if (!best) return warn(bracket + 2, mid, lines.join(' / '), edit);
+        for (const b of best.boxes) {
+          print({ ...b, middle: b.middle + best.at, top: b.top + best.at, bottom: b.bottom + best.at }, '#111', edit);
+        }
+      }
+      function finish() {
+        pending.sort((a, b) => (a.seg.lane || 0) - (b.seg.lane || 0) || a.seg.from - b.seg.from || a.seg.to - b.seg.to);
+        pending.forEach(place);
+      }
+      return { rail, guide, label, bow, endpoint, polygon, shape, multiline, finish };
     }
 
     function gengaTimesheetParseManual(raw) {
@@ -118978,46 +119061,16 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
 
     function renderTimesheetBlockCamera(start, xInb, cameraW, draw, camera) {
       const { TOP, NAMEH, ROWH, RED } = TIMESHEET_FORM;
-      const { svg, node, text, textCompact, textPlate, line } = draw;
-      const { camSpans, camLaneCount, camLaneGap, ringR, camLabelOffset, camFr, groupWhole, camLift, preview } = camera;
-      const blockEnd = start + 71;
-      const gengaAppendCamShapePolygon = function(points, fill, stroke) {
-        node('polygon', {
-          points: points.map(function(p) { return p[0] + ',' + p[1]; }).join(' '),
-          fill: fill || 'rgba(31,111,235,.42)',
-          stroke: stroke || '#111',
-          'stroke-width': 1.4
+      const { svg, node } = draw;
+      const { camSpans, camLaneCount, camFr, groupWhole, camLift, preview } = camera;
+      const blockEnd = start + 71, edge = f => TOP + NAMEH + (f - start) * ROWH;
+      const paint = makeTimesheetCameraPainter({ x: xInb, width: cameraW, count: camLaneCount,
+        first: start, last: blockEnd, edge, preview, track: camSpans.some(s => s.to >= start && s.from <= blockEnd && cameraInstructionLines(s).length > 1) }, (type, attrs, value) => {
+          const item = node(type, attrs);
+          if (type === 'text') item.textContent = value;
+          return item;
         });
-      };
-      const gengaRenderCamShape = function(shape, areaX, areaW, rowTop, height, lane, laneCount) {
-        if (!shape) return false;
-        const laneX = gengaDistributedLaneX(areaX, areaW, lane || 0, laneCount, 12);
-        const laneW = areaW / Math.max(3, Math.max(1, laneCount));
-        const baseW = Math.max(18, Math.min(areaW - 10, laneW * 0.82));
-        const usableW = Math.min(Math.max(8, areaW - 8), Math.max(18, baseW * (2 / 3)));
-        const minX = areaX + 4, maxX = areaX + areaW - 4;
-        let x1 = laneX - usableW / 2, x2 = laneX + usableW / 2;
-        if (x1 < minX) { x1 = minX; x2 = x1 + usableW; }
-        if (x2 > maxX) { x2 = maxX; x1 = x2 - usableW; }
-        const cx = (x1 + x2) / 2;
-        const y1 = rowTop + 2, y2 = rowTop + Math.max(4, height - 2);
-        const midY = (y1 + y2) / 2;
-        if (y2 <= y1 + 2) return false;
-        if (shape === 'fi') {
-          gengaAppendCamShapePolygon([[cx, y1], [x2, y2], [x1, y2]]);
-          return { x1: x1, x2: x2, cx: cx, y1: y1, y2: y2, midY: midY };
-        }
-        if (shape === 'fo') {
-          gengaAppendCamShapePolygon([[x1, y1], [x2, y1], [cx, y2]]);
-          return { x1: x1, x2: x2, cx: cx, y1: y1, y2: y2, midY: midY };
-        }
-        if (shape === 'ol') {
-          gengaAppendCamShapePolygon([[x1, y1], [x2, y1], [cx, midY]]);
-          gengaAppendCamShapePolygon([[cx, midY], [x2, y2], [x1, y2]]);
-          return { x1: x1, x2: x2, cx: cx, y1: y1, y2: y2, midY: midY };
-        }
-        return false;
-      };
+      const text = (x, y, value, size, fill, anchor) => paint.label(value, x, y, size, anchor, fill, undefined, false);
       const gengaDrawCamTargetShapeText = function(areaX, areaW, shapeLayout, seg, shapeInfo) {
         if (!shapeLayout || !gengaIsCameraTargetShapeSegment(seg, shapeInfo)) return;
         const targetText = String(seg && seg.text || '').trim();
@@ -119049,67 +119102,11 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         camEndpointDrawn.add(dedupeKey);
         const lb = String(labelText || '').trim();
         if (!lb) return;
-        line(camMid - 8, y, camMid + 10, y, '#111', 1.6);
-        const dense = camLaneGap < 20;
-        const endpointR = dense ? Math.max(2, camLaneGap * 0.40) : ringR;
-        const cx = dense ? camMid : camMid + camLabelOffset + ringR;
-        if (lb.length === 1) {
-          node('circle', {
-            cx: cx,
-            cy: y,
-            r: endpointR,
-            fill: '#fff',
-            'fill-opacity': 0.5,
-            stroke: '#111',
-            'stroke-width': 1.1
-          });
-          text(cx, y, lb, dense ? Math.max(4, camLaneGap * 0.7) : 12, '#111');
-        } else { textPlate(cx, y, '(' + lb + ')', 10); text(cx, y, '(' + lb + ')', 10, '#111'); }
-        const fr = camFr[lb];
-        if (fr) { textPlate(cx + ringR + 1, y, fr, 7, 'start'); text(cx + ringR + 1, y, fr, 7, '#111', 'start'); }
+        paint.guide(camMid - 8, y, camMid + 10, y, 1.6);
+        paint.endpoint(camMid, y, lb, camFr[lb], ROWH);
       };
       const camLiftFrom = svg.childNodes.length;
-      const camBow = function(laneX, yTop, yBottom, spanH, label) {
-        if (yBottom <= yTop) return;
-        const bow = Math.min(15, Math.max(5, spanH * 0.11), Math.max(4, camLaneGap * 0.3));
-        const ctrlX = laneX + bow * 2;
-        const midY = (yTop + yBottom) / 2;
-        const dense = camLaneGap < 20;
-        const chars = Array.from(String(label || ''));
-        const labelSize = Math.max(4, Math.min(12, camLaneGap * 0.8));
-        const denseHeight = chars.length * labelSize;
-        const gapH = label ? (dense ? Math.min(denseHeight / 2 + 2, spanH * 0.42) : Math.min(ROWH * 0.62, spanH * 0.42)) : 0;
-        let acc = [];
-        const flush = function() {
-          if (acc.length > 1) node('path', {
-            d: 'M' + acc.map(function(p) { return p[0].toFixed(2) + ' ' + p[1].toFixed(2); }).join('L'),
-            fill: 'none',
-            stroke: '#111',
-            'stroke-width': 1,
-            'stroke-linecap': 'round'
-          });
-          acc = [];
-        };
-        for (let k = 0; k <= 48; k++) {
-          const t = k / 48, mt = 1 - t;
-          const py = yTop + (yBottom - yTop) * t;
-          if (py - yTop < 5 || yBottom - py < 5) { flush(); continue; }
-          if (gapH && Math.abs(py - midY) < gapH) { flush(); continue; }
-          acc.push([mt * mt * laneX + 2 * mt * t * ctrlX + t * t * laneX, py]);
-        }
-        flush();
-        if (label && dense) {
-          chars.forEach(function(ch, i) {
-            const y = midY + (i - (chars.length - 1) / 2) * labelSize;
-            textPlate(laneX, y, ch, labelSize);
-            text(laneX, y, ch, labelSize, '#111');
-          });
-        } else if (label) {
-          textPlate(laneX + bow, midY, label, SHEET_CAMERA_TEXT_SIZE, 'middle', true);
-          textCompact(laneX + bow, midY, label, SHEET_CAMERA_TEXT_SIZE, '#111');
-        }
-      };
-      const groupSpan = {}, seriesMarks = [];
+      const groupSpan = {};
       camSpans.forEach(function(s) {
         if (s.to < start || s.from > blockEnd) return;
         if (!gengaSheetSegIsFrameLabelled(s)) return;
@@ -119122,31 +119119,25 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       Object.keys(groupSpan).forEach(function(key) {
         const g = groupSpan[key];
         if (!g.name || g.to <= g.from) return;
-        const gx = gengaDistributedLaneX(xInb, cameraW, g.lane, camLaneCount, 12);
+        const gx = paint.rail(g.lane);
         const gy0 = TOP + NAMEH + (g.from - start) * ROWH;
         const gy1 = TOP + NAMEH + (g.to - start + 1) * ROWH;
         const whole = groupWhole[key];
         const globalMid = whole ? whole.from + Math.floor((whole.to - whole.from) / 2) : null;
         const gLabel = (globalMid != null && globalMid >= g.from && globalMid <= g.to) ? g.name : '';
-        if (gLabel) seriesMarks.push({ lane: g.lane, y: (gy0 + gy1) / 2 });
-        camBow(gx, gy0 + ROWH / 2, gy1 - ROWH / 2, gy1 - gy0, gLabel);
+        paint.bow(gx, gy0 + ROWH / 2, gy1 - ROWH / 2, ROWH, gLabel);
       });
       camSpans.forEach(function(s) {
         if (s.to < start || s.from > blockEnd) return;
         const from = Math.max(s.from, start), to = Math.min(s.to, blockEnd);
-        const camMid = gengaDistributedLaneX(xInb, cameraW, s.lane || 0, camLaneCount, 12);
+        const camMid = paint.rail(s.lane);
         const yA = TOP + NAMEH + (from - start + 0.5) * ROWH;
         const yB = TOP + NAMEH + (to - start + 0.5) * ROWH;
         const yFill0 = TOP + NAMEH + (from - start) * ROWH;
         const yFill1 = TOP + NAMEH + (to - start + 1) * ROWH;
         const instructionLines = cameraInstructionLines(s);
         if (instructionLines.length > 1) {
-          drawMultilineSheetCameraInstruction(s, instructionLines, { x: xInb, width: cameraW, count: camLaneCount,
-            first: start, last: blockEnd, seriesMarks, preview, edge: f => TOP + NAMEH + (f - start) * ROWH }, camSpans, (type, attrs, value) => {
-              const item = node(type, attrs);
-              if (type === 'text') item.textContent = value;
-              return item;
-            });
+          paint.multiline(s, instructionLines);
           return;
         }
         const cameraShapeInfo = gengaCameraSpecialShapeInfo(s);
@@ -119154,16 +119145,17 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const cameraTargetShape = gengaIsCameraTargetShapeSegment(s, cameraShapeInfo);
         const withinCutOl = gengaWithinCutOlInfo(s);
         if (withinCutOl) {
-          const olLayout = gengaRenderCamShape('ol', xInb, cameraW, yFill0, yFill1 - yFill0, s.lane || 0, camLaneCount);
+          const olLayout = paint.shape('ol', s.lane, yFill0, yFill1 - yFill0);
           if (olLayout) gengaDrawWithinCutOlLabels(olLayout, s, withinCutOl);
         } else if (cameraShape) {
-          const shapeLayout = gengaRenderCamShape(cameraShape, xInb, cameraW, yFill0, yFill1 - yFill0, s.lane || 0, camLaneCount);
+          const shapeLayout = paint.shape(cameraShape, s.lane, yFill0, yFill1 - yFill0);
           gengaDrawCamTargetShapeText(xInb, cameraW, shapeLayout, s, cameraShapeInfo);
         } else {
-          line(camMid, yFill0, camMid, yFill1, '#111', 1.1);
+          paint.guide(camMid, yFill0, camMid, yFill1);
           if (!gengaSheetSegIsFrameLabelled(s)) {
             const segText = gengaCamSegmentDisplayText(s.label, s.endLabel, s.text);
-            camBow(camMid, yA, yB, yFill1 - yFill0, segText);
+            const middle = (s.from + s.to) / 2;
+            paint.bow(camMid, yA, yB, ROWH, middle >= from && middle <= to ? segText : '');
           }
         }
         if (!withinCutOl && !cameraTargetShape) {
@@ -119171,6 +119163,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           if (s.to <= blockEnd) camEndpoint(camMid, yB, s.endLabel);
         }
       });
+      paint.finish();
       for (let i = camLiftFrom; i < svg.childNodes.length; i++) camLift.push(svg.childNodes[i]);
     }
 
@@ -119251,12 +119244,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         : gengaAssignCameraLanes(gengaTimesheetParseManual(meta.dialogueManual || ''));
       const dialogLaneCount = Math.max.apply(null, dialogSpans.map(function(s) { return (s.lane || 0) + 1; }).concat([1]));
 
-      const camLaneGap = camLaneCount > 1 ? (cameraW - 24) / (camLaneCount - 1) : (cameraW - 12);
-      const camLabelOffsetBase = 13, camRingRBase = Math.min(cameraW * 0.16, ROWH * 0.62, 11);
-      const camLabelFootprint = camLabelOffsetBase + camRingRBase * 2;
-      const camLaneScale = Math.max(0.35, Math.min(1, (camLaneGap * 0.85) / camLabelFootprint));
-      const camLabelOffset = camLabelOffsetBase * camLaneScale;
-      const ringR = camRingRBase * camLaneScale;
       svg.innerHTML = '';
       svg.setAttribute('viewBox', '0 0 ' + PAGE_W + ' ' + PAGE_H);
       svg.removeAttribute('width');
@@ -119285,7 +119272,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       });
       const camFr = meta.cameraEndpointFr || Object.assign(gengaSheetCameraEndpointFr(camGt), gengaSheetLayerFxEndpointPercent(camGt));
       const layout = { areaW, dialogW, cameraW, nCol, cellW, circR: Math.min(cellW * 0.42, ROWH * 0.42, 13) };
-      const camera = { camSpans, camLaneCount, camLaneGap, ringR, camLabelOffset, camFr, groupWhole, camLift, preview: meta.syncPlayhead === true };
+      const camera = { camSpans, camLaneCount, camFr, groupWhole, camLift, preview: meta.syncPlayhead === true };
       const content = { gt, meta, labels, glyphs, pageFrom, total, dialogSpans, dialogLaneCount, plateTags, plateEntries, memoObstacles, camera };
       for (let index = 0; index < blocks.length; index++) renderTimesheetBlock(blocks[index], layout, draw, content);
       camLift.forEach(function(el) { svg.appendChild(el); });
@@ -119363,21 +119350,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         e.textContent = String(s == null ? '' : s);
         return e;
       };
-      const textCompact = function(x, y, s, size, fill, anchor) {
-        const e = node('text', {
-          x: 0,
-          y: 0,
-          'font-size': size,
-          'font-weight': 700,
-          fill: fill,
-          'text-anchor': anchor || 'middle',
-          'dominant-baseline': 'middle',
-          'letter-spacing': '-0.4px',
-          transform: 'translate(' + x + ' ' + y + ') scale(' + SHEET_COMPACT_TEXT_SCALE_X + ' 1)'
-        });
-        e.textContent = String(s == null ? '' : s);
-        return e;
-      };
       const textPlate = function(cx, cy, s, size, anchor, compact) {
         const str = String(s == null ? '' : s);
         if (!str) return;
@@ -119389,7 +119361,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const x = anchor === 'start' ? cx - 2 : (anchor === 'end' ? cx - w - 2 : cx - w / 2 - 2);
         node('rect', { x: x, y: cy - size * 0.66, width: w + 4, height: size * 1.32, fill: '#fff', 'fill-opacity': 0.5 });
       };
-      return { svg, node, line, rect, text, textBaseline, textPlate, textCompact, wavyLine };
+      return { svg, node, line, rect, text, textBaseline, textPlate, wavyLine };
     }
     function renderTimesheetHeader(draw, meta, dur, pageText) {
       const { GREY } = TIMESHEET_FORM;
