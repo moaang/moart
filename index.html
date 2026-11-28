@@ -32,7 +32,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3631</title>
+  <title>MoArt ver3632</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -110905,13 +110905,13 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     state.genga.storePruneTimer = 0;
     function scheduleGengaStorePrune() {
       if (state.genga.storePruneTimer) return;
-      const genga = (state.genga.drawStore instanceof Map && state.genga.drawStore.size > 0) || state.genga.pendingDrawingEncode.size > 0;
+      const genga = state.genga.drawStore.size > 0 || state.genga.pendingDrawingEncode.size > 0;
       const conteBlobs = state.layerBlobUrlRegistry instanceof Map && state.layerBlobUrlRegistry.size > 0;
       if (!genga && !conteBlobs) return;
       state.genga.storePruneTimer = setTimeout(function() {
         state.genga.storePruneTimer = 0;
         sweepUnreferencedLayerBlobUrls();
-        if (!(state.genga.drawStore instanceof Map && state.genga.drawStore.size) && !state.genga.pendingDrawingEncode.size) return;
+        if (!state.genga.drawStore.size && !state.genga.pendingDrawingEncode.size) return;
         const freed = gengaPruneRuntimeStores({ keepPendingEncodes: true });
         if (freed && freed.drawings) {
           console.info('[gengaStore] reclaimed ' + freed.drawings + ' drawing(s) dropped from history - '
@@ -132885,7 +132885,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return Number.isFinite(v) ? Math.max(0, Math.min(80, v)) : 0;
     } catch (e) { return 0; } })();
     function gengaSilRadiusPx() { const v = state.genga.silRadius; return Number.isFinite(v) ? Math.max(0, Math.min(80, v)) : 0; }
-    function gengaSilInvalidateCaches() { try {
+    function gengaSilInvalidateCaches() {
       gengaDougaCache.clear();
       gengaDougaEnvCache.clear();
       gengaEnvMaskCache.clear();
@@ -132894,7 +132894,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       gengaDougaBrushCache.clear();
       gengaSilBrushPreview = null;
       gengaSilCompositeClear();
-    } catch (e) {} }
+    }
     function setGengaSilRadiusPx(v) {
       v = Math.max(0, Math.min(80, Math.round(Number(v) || 0)));
       state.genga.silRadius = v;
@@ -133918,14 +133918,15 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return step.value;
     }
     let gengaSilCutWorker = null;
-    function gengaSilCutWorkerClose(state) {
-      if (!state) return;
-      state.worker?.terminate();
-      if (state.url) URL.revokeObjectURL(state.url);
-      state.worker = null;
-      state.url = null;
-      state.jobs.forEach(function(job) { job.reject(new Error('Silhouette cut worker closed')); });
-      state.jobs.clear();
+    const GENGA_SIL_CUT_WORKER_STALL_MS = 2000;
+    function gengaSilCutWorkerClose(cutWorker) {
+      if (!cutWorker) return;
+      cutWorker.worker?.terminate();
+      if (cutWorker.url) URL.revokeObjectURL(cutWorker.url);
+      cutWorker.worker = null;
+      cutWorker.url = null;
+      cutWorker.jobs.forEach(function(resolve) { resolve(null); });
+      cutWorker.jobs.clear();
     }
     function gengaSilCutWorkerForView() {
       if (gengaSilCutWorker && (!gengaSilDiagnosticsActive() || !gengaTimelineViewCurrent(gengaSilCutWorker.owner))) {
@@ -133935,52 +133936,49 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (!gengaSilDiagnosticsActive()) return null;
       if (gengaSilCutWorker && !gengaSilCutWorker.worker && !gengaSilCutWorker.broken) gengaSilCutWorker = null;
       if (!gengaSilCutWorker) {
-        const state = gengaSilCutWorker = { owner: gengaTimelineViewOwner(), worker: null, url: null, jobs: new Map(), next: 0, ready: false, broken: false };
+        const cutWorker = gengaSilCutWorker = { owner: gengaTimelineViewOwner(), worker: null, url: null, jobs: new Map(), next: 0, ready: false, broken: false };
         try {
           const code = 'const cut = ' + gengaDougaBrushCut.toString() +
             '; self.postMessage([0, null]); self.onmessage = function(e) { const [id, args] = e.data; const result = cut(...args);' +
             'self.postMessage([id, result], [result.buffer]); };';
-          state.url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
-          const worker = state.worker = new Worker(state.url);
+          cutWorker.url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+          const worker = cutWorker.worker = new Worker(cutWorker.url);
           worker.onmessage = function(ev) {
             const [id, value] = ev.data;
-            if (id === 0) { state.ready = true; return; }
-            const job = state.jobs.get(id);
-            if (job) job.resolve(value);
+            if (id === 0) { cutWorker.ready = true; return; }
+            cutWorker.jobs.get(id)?.(value);
           };
           worker.onerror = worker.onmessageerror = function(ev) {
             ev.preventDefault();
-            state.broken = true;
-            gengaSilCutWorkerClose(state);
+            cutWorker.broken = true;
+            gengaSilCutWorkerClose(cutWorker);
           };
         } catch (error) {
-          state.broken = true;
-          gengaSilCutWorkerClose(state);
+          cutWorker.broken = true;
+          gengaSilCutWorkerClose(cutWorker);
         }
       }
       return gengaSilCutWorker.worker ? gengaSilCutWorker : null;
     }
     async function gengaDougaBrushWorker(job, current) {
-      const state = gengaSilCutWorkerForView();
+      const cutWorker = gengaSilCutWorkerForView();
       let step = job.next();
       while (!step.done) {
         if (!current()) throw new Error('Silhouette brush preview superseded');
         let result;
-        if (state?.worker && state.ready) {
-          const id = ++state.next;
-          let timeout;
-          try {
-            result = await new Promise(function(resolve, reject) {
-              state.jobs.set(id, { resolve, reject });
-              timeout = setTimeout(reject, 2000);
-              state.worker.postMessage([id, step.value]);
-            });
-          } catch (error) {
-            gengaSilCutWorkerClose(state);
-          } finally {
-            clearTimeout(timeout);
-            state.jobs.delete(id);
-          }
+        if (cutWorker?.worker && cutWorker.ready) {
+          const id = ++cutWorker.next;
+          let stall;
+          result = await new Promise(function(resolve) {
+            cutWorker.jobs.set(id, resolve);
+            stall = setTimeout(function() {
+              cutWorker.broken = true;
+              gengaSilCutWorkerClose(cutWorker);
+            }, GENGA_SIL_CUT_WORKER_STALL_MS);
+            cutWorker.worker.postMessage([id, step.value]);
+          });
+          clearTimeout(stall);
+          cutWorker.jobs.delete(id);
         }
         if (!current()) throw new Error('Silhouette brush preview superseded');
         step = job.next(result || gengaDougaBrushCut(...step.value));
@@ -135094,9 +135092,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         for (const i of reg) hm[i] = 0;
       }
       M.holes = holes;
-      if (Number.isFinite(M.byteLength)) {
-        for (const h of holes) M.byteLength += h.pts.byteLength + (h.outline?.byteLength || 0);
-      }
+      for (const h of holes) M.byteLength += h.pts.byteLength + (h.outline?.byteLength || 0);
       return holes;
     }
     const gengaDougaAlignCache = new Map();
@@ -135302,7 +135298,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (al === undefined) {
         al = gengaDougaComputeAlign(ax, ay, bx2, by2, NP);
         boundedMapSet(gengaDougaAlignCache, cacheKey, al, 32);
-        if (state.genga.silDebug) console.log('[douga align]', cacheKey, 'k=' + al.k, 'rev=' + al.rev, 'theta=' + (al.theta * 180 / Math.PI).toFixed(1) + '°');
       }
       const precise = detail && (VA.outline || VB.outline);
       let bs = al.bs;
@@ -136934,7 +136929,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           }
         } catch (error) {
           request.raster = null;
-          if (current()) warnOnce('dougaBrushWorker', '[genga] 실루엣 붓 준비 실패', error);
+          if (current()) warnOnce('dougaBrushWorker', '[genga] Silhouette brush preview failed', error);
         }
         draw();
       };
