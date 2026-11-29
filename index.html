@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3670</title>
+  <title>MoArt ver3671</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -29119,6 +29119,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3671, items: [{en:"Reopening a .moart reuses the media the browser already stored instead of storing another copy.",ja:"同じ.moartを開き直すと、ブラウザーに保存済みの素材を使い回し、複製を増やしません。",ko:"같은 .moart를 다시 열면 브라우저에 이미 저장된 소재를 다시 쓰고 사본을 늘리지 않습니다.",zh:"重新打开同一.moart时复用浏览器已存储的素材，不再增加副本。"}] },
       { ver: 3670, items: [{en:"Shooting memos show camera framing, layer scale and rotation below their keys.",ja:"撮影メモのキーの下にカメラのFr・レイヤー倍率・回転角を表示します。",ko:"촬영메모의 각 키 아래에 카메라 Fr, 레이어 배율, 회전 각도를 표시합니다.",zh:"摄影备注在各关键点下方显示取景框尺寸、图层缩放和旋转角度。"}] },
       { ver: 3669, items: [{en:"The save button shows the linked .moart file name. Right-click or long-press it to save under another name.",ja:"保存ボタンの横に保存先の.moartファイル名を表示します。右クリック・長押しで別名で保存できます。",ko:"저장 버튼 옆에 저장되는 .moart 파일 이름을 표시합니다. 우클릭·길게 누르면 다른 이름으로 저장합니다.",zh:"保存按钮旁显示保存到的.moart文件名。右键或长按可另存为。"}] },
       { ver: 3668, items: [{en:"Consecutive camera moves with the same target and instruction share one memo line.",ja:"同じ対象と指示が続くカメラワークを撮影メモの1行にまとめます。",ko:"대상과 지시가 같은 연속 카메라워크를 촬영 메모 한 줄에 표시합니다.",zh:"同一对象的连续相同摄影指示合并为一行。"}] },
@@ -36697,12 +36698,13 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const storage = clip && clip.mediaStorage && typeof clip.mediaStorage === 'object' ? clip.mediaStorage : null;
       return storage && storage.kind === 'indexeddb' ? String(storage.key || '') : '';
     }
-    async function storeVideoMediaRecordInIndexedDb(blob, mime, write) {
-      const key = INDEXED_DB_VIDEO_KEY_PREFIX + newPrefixedId('video');
+    async function storeVideoMediaRecordInIndexedDb(blob, mime, write, importOwner) {
+      const key = importOwner ? await contentAssetKey(INDEXED_DB_VIDEO_KEY_PREFIX, blob, importOwner) : INDEXED_DB_VIDEO_KEY_PREFIX + newPrefixedId('video');
       const mediaMime = mime || blob.type || 'video/mp4';
       const size = Math.round(Number(blob.size) || 0);
       const savedAt = new Date().toISOString();
-      if (!await persistAudioRecord(key, { blob: blob, mime: mediaMime, size: size, savedAt: savedAt }, write)) return null;
+      const value = { blob: blob, mime: mediaMime, size: size, savedAt: savedAt };
+      if (!await (importOwner ? persistContentAssetRecord(key, value, write) : persistAudioRecord(key, value, write))) return null;
       return { kind: 'indexeddb', key: key, mime: mediaMime, size: size, savedAt: savedAt };
     }
     async function readVideoMediaBlobFromIndexedDb(clip) {
@@ -62914,19 +62916,42 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       return blob;
     }
 
-    async function storeLayerDrawingBatchInIndexedDb(items, owner, batch) {
+    async function storeLayerDrawingBatchInIndexedDb(items, owner, batch, byContent) {
       assertProjectIoOwner(owner);
-      const records = items.map(function(item) {
-        const mime = item.mime || item.blob.type || item.drawing.bitmapStorage && item.drawing.bitmapStorage.mime || 'image/png';
-        return { key: newLayerDrawingIndexedDbKey(item.ref), value: { blob: item.blob, mime: mime,
-          size: Math.round(Number(item.blob.size) || 0), savedAt: new Date().toISOString() } };
-      });
+      const records = [];
+      try {
+        for (const item of items) {
+          const mime = item.mime || item.blob.type || item.drawing.bitmapStorage && item.drawing.bitmapStorage.mime || 'image/png';
+          const key = byContent ? await contentAssetKey(INDEXED_DB_LAYER_DRAWING_KEY_PREFIX, item.blob, owner) : newLayerDrawingIndexedDbKey(item.ref);
+          records.push({ key: key, value: { blob: item.blob, mime: mime, size: Math.round(Number(item.blob.size) || 0), savedAt: new Date().toISOString() } });
+        }
+      } catch (error) {
+        assertProjectIoOwner(owner);
+        return items.map(function() { return error; });
+      }
       const keys = records.map(function(record) { return record.key; });
       storageLeaseChange(storedAssetSaveLeases, keys, 1);
       try {
         storageRootsChanged();
+        let valid = new Set();
+        if (byContent) {
+          try {
+            valid = await workspaceDbValidAssetKeys(Array.from(new Map(records.map(function(record) {
+              return [record.key, { key: record.key, size: record.value.size }];
+            })).values()));
+          } catch (error) {
+            assertProjectIoOwner(owner);
+            return items.map(function() { return error; });
+          }
+        }
+        assertProjectIoOwner(owner);
         batch = batch || createWorkspaceDbWriteBatch(owner, true);
-        const results = await Promise.allSettled(records.map(function(record) { return batch.write(record.key, record.value); }));
+        const writes = new Map();
+        const results = await Promise.allSettled(records.map(function(record) {
+          if (valid.has(record.key)) return true;
+          if (!writes.has(record.key)) writes.set(record.key, batch.write(record.key, record.value));
+          return writes.get(record.key);
+        }));
         assertProjectIoOwner(owner);
         return items.map(function(item, i) {
           const result = results[i], value = records[i].value;
@@ -66010,6 +66035,36 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
     function newLayerDrawingIndexedDbKey(ref) {
       return INDEXED_DB_LAYER_DRAWING_KEY_PREFIX + newPrefixedId(ref || 'drawing');
     }
+    async function contentAssetKey(prefix, blob, owner) {
+      const digest = await localRecoveryHash(blob);
+      assertProjectIoOwner(owner);
+      return prefix + 'sha256-' + digest;
+    }
+    async function workspaceDbValidAssetKeys(records) {
+      if (!records.length) return new Set();
+      return workspaceDbRetrying(function(db) {
+        return workspaceDbOp(db, 'asset check ' + records.length, function(resolve, reject) {
+          const valid = new Set();
+          const tx = db.transaction(WORKSPACE_STORE_NAME, 'readonly');
+          const store = tx.objectStore(WORKSPACE_STORE_NAME);
+          tx.oncomplete = function() { resolve(valid); };
+          tx.onabort = function() { reject(tx.error || new Error('Asset check aborted')); };
+          records.forEach(function(record) {
+            const req = store.get(record.key);
+            req.onsuccess = function() {
+              if (audioRecordValid(record.key, req.result) && req.result.blob.size === record.size) valid.add(record.key);
+            };
+          });
+        });
+      });
+    }
+    async function persistContentAssetRecord(key, value, write) {
+      storageLeaseChange(storedAssetSaveLeases, [key], 1);
+      try {
+        storageRootsChanged();
+        return (await workspaceDbValidAssetKeys([{ key: key, size: value.blob.size }])).has(key) || await persistAudioRecord(key, value, write);
+      } finally { storageLeaseChange(storedAssetSaveLeases, [key], -1); }
+    }
 
     function layerDrawingIndexedDbKeyStored(drawing) {
       const storage = drawing && drawing.bitmapStorage && typeof drawing.bitmapStorage === 'object' ? drawing.bitmapStorage : null;
@@ -67292,7 +67347,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         }
         const storage = c.audioStorage || {};
         const storedKey = audioClipIndexedDbStorageKey(c);
-        const sourceKey = /^data:/i.test(url) ? url : storedKey ? 'idb:' + storedKey
+        const sourceKey = /^data:/i.test(url) ? url : storedKey ? JSON.stringify(['idb', storedKey, c.audioFileName || ''])
           : (!storage.kind || storage.kind === 'workspace') && owner.handle && (storage.fileName || c.audioFileName)
             ? JSON.stringify(['workspace', storage.dir || owner.settings.audioDir, storage.fileName || c.audioFileName]) : url;
         let entry = audioMap.get(sourceKey);
@@ -67324,7 +67379,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         assertProjectIoOwner(owner);
         const key = c.mediaFileName
           ? JSON.stringify([c.mediaStorage && c.mediaStorage.dir || owner.settings.videoDir, c.mediaFileName])
-          : videoClipIndexedDbStorageKey(c) || ('id:' + c.id);
+          : videoClipIndexedDbStorageKey(c) ? JSON.stringify(['idb', videoClipIndexedDbStorageKey(c), c.mediaStorage.fileName || '']) : 'id:' + c.id;
         if (!videoMap.has(key)) {
           const url = c.mediaDataUrl || videoUrls[videoClipPlaybackKey(c)] || '';
           if (!url) {
@@ -68888,7 +68943,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         await refsImportBundle(state.project, entries, owner, missing);
         assertProjectIoOwner(owner);
         const preferIndexedDb = indexedDbAvailable();
-        const layerBatch = preferIndexedDb ? createWorkspaceDbWriteBatch(owner, true) : null,
+        const layerBatch = preferIndexedDb ? createWorkspaceDbWriteBatch(owner) : null,
           assetBatch = createWorkspaceDbWriteBatch(owner);
         const ctx = { owner: owner, request: request, lookup: lookup, missing: missing, preferIndexedDb: preferIndexedDb, assetBatch: assetBatch, layerBatch: layerBatch };
         await importZipLayerDrawings(ctx);
@@ -68949,7 +69004,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         const items = pendingDrawings;
         pendingDrawings = [];
         pendingBytes = 0;
-        const errors = await storeLayerDrawingBatchInIndexedDb(items, owner, layerBatch);
+        const errors = await storeLayerDrawingBatchInIndexedDb(items, owner, layerBatch, true);
         assertProjectIoOwner(owner);
         items.forEach(function(item, i) {
           if (!errors[i]) finishDrawing(item.drawing);
@@ -69083,19 +69138,21 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
             let shared = sharedAudioByBase[base];
             if (!shared) {
               const blob = entry.blob.slice(0, entry.blob.size, mime);
-              const key = indexedDbAudioStorageKey(newPrefixedId('audio'));
               const savedAt = new Date().toISOString();
-              const done = persistAudioRecord(key, { blob: blob, mime: mime, size: blob.size, fileName: fileName, savedAt: savedAt }, assetBatch.write);
-              shared = sharedAudioByBase[base] = { key: key, blob: blob, mime: mime, size: blob.size, savedAt: savedAt, done: done };
+              const done = contentAssetKey(INDEXED_DB_AUDIO_KEY_PREFIX, blob, owner).then(async function(key) {
+                return await persistContentAssetRecord(key, { blob: blob, mime: mime, size: blob.size, fileName: fileName, savedAt: savedAt }, assetBatch.write) ? key : '';
+              });
+              shared = sharedAudioByBase[base] = { blob: blob, mime: mime, size: blob.size, savedAt: savedAt, done: done };
             }
-            if (!await shared.done) {
+            const key = await shared.done;
+            if (!key) {
               if (sharedAudioByBase[base] === shared) delete sharedAudioByBase[base];
               throw new Error('Audio write refused');
             }
             assertProjectIoOwner(owner);
             clip.audioMime = shared.mime;
             clip.audioDataUrl = '';
-            clip.audioStorage = { kind: 'indexeddb', key: shared.key, fileName: fileName, mime: shared.mime, size: shared.size, savedAt: shared.savedAt };
+            clip.audioStorage = { kind: 'indexeddb', key: key, fileName: fileName, mime: shared.mime, size: shared.size, savedAt: shared.savedAt };
             replaceWorkspaceObjectUrl('audio', clip.id, shared.blob);
           } else {
             const blob = entry.blob.slice(0, entry.blob.size, mime);
@@ -69144,7 +69201,11 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const sharedVideoByBase = {};
       let pendingVideo = [], pendingVideoBytes = 0;
       const videoRecord = function(row) {
-        return sharedVideoByBase[row.base] || (sharedVideoByBase[row.base] = storeVideoMediaRecordInIndexedDb(row.blob, row.mime, assetBatch.write));
+        if (!sharedVideoByBase[row.base]) {
+          sharedVideoByBase[row.base] = storeVideoMediaRecordInIndexedDb(row.blob, row.mime, assetBatch.write, owner);
+          sharedVideoByBase[row.base].catch(function() {});
+        }
+        return sharedVideoByBase[row.base];
       };
       const flushVideo = async function() {
         const rows = pendingVideo;
