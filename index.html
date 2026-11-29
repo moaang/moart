@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3656</title>
+  <title>MoArt ver3657</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -30713,6 +30713,33 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         alert(t('msg.genga.newProject.createFailed', error && error.message ? error.message : error));
       }
     }
+    function gengaPoolScanImage(img) {
+      const iw = img.naturalWidth || img.width || 1,
+        ih = img.naturalHeight || img.height || 1,
+        f = Math.max(1, Math.ceil(Math.max(iw, ih) / 1200));
+      const src = document.createElement('canvas');
+      src.width = iw;
+      src.height = ih;
+      const sx = src.getContext('2d', { willReadFrequently: true });
+      sx.drawImage(img, 0, 0);
+      const d = sx.getImageData(0, 0, iw, ih).data;
+      paintReleaseCanvas(src);
+      const w = Math.ceil(iw / f), h = Math.ceil(ih / f), out = new ImageData(w, h), o = out.data;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        let best = -1, bm = 999;
+        for (let yy = y * f; yy < Math.min(ih, y * f + f); yy++) for (let xx = x * f; xx < Math.min(iw, x * f + f); xx++) {
+          const i = (yy * iw + xx) * 4, a = d[i + 3] / 255, m = Math.min(d[i], d[i + 1], d[i + 2]) * a + 255 * (1 - a);
+          if (m < bm) { bm = m; best = i; }
+        }
+        const j = (y * w + x) * 4;
+        o[j] = d[best];
+        o[j + 1] = d[best + 1];
+        o[j + 2] = d[best + 2];
+        o[j + 3] = d[best + 3];
+      }
+      return out;
+    }
+
     function createGengaScanControls(st, fields, preview, isClosed) {
       const { stage, paperRatioTabs, dpiSel, paperWEl, paperHEl, hint } = fields;
       const { aspect, applyA4CameraDefault, recompute, setActive, renderPreview, syncInputs } = preview;
@@ -30726,32 +30753,6 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const paperBlendTabs = document.getElementById('gengaPaperBlendTabs');
       const paperSideTabs = document.getElementById('gengaPaperSideTabs');
       let scanPooled = null, scanCv = null;
-      const poolScan = function(img) {
-        const iw = img.naturalWidth || img.width || 1,
-          ih = img.naturalHeight || img.height || 1,
-          f = Math.max(1, Math.ceil(Math.max(iw, ih) / 1200));
-        const src = document.createElement('canvas');
-        src.width = iw;
-        src.height = ih;
-        const sx = src.getContext('2d', { willReadFrequently: true });
-        sx.drawImage(img, 0, 0);
-        const d = sx.getImageData(0, 0, iw, ih).data;
-        paintReleaseCanvas(src);
-        const w = Math.ceil(iw / f), h = Math.ceil(ih / f), out = new ImageData(w, h), o = out.data;
-        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-          let best = -1, bm = 999;
-          for (let yy = y * f; yy < Math.min(ih, y * f + f); yy++) for (let xx = x * f; xx < Math.min(iw, x * f + f); xx++) {
-            const i = (yy * iw + xx) * 4, a = d[i + 3] / 255, m = Math.min(d[i], d[i + 1], d[i + 2]) * a + 255 * (1 - a);
-            if (m < bm) { bm = m; best = i; }
-          }
-          const j = (y * w + x) * 4;
-          o[j] = d[best];
-          o[j + 1] = d[best + 1];
-          o[j + 2] = d[best + 2];
-          o[j + 3] = d[best + 3];
-        }
-        return out;
-      };
       const rebuildScanKeyed = function() {
         if (!scanCv) {
           scanCv = document.createElement('canvas');
@@ -30760,7 +30761,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         }
         scanCv.hidden = !st.scanImg;
         if (!st.scanImg) { scanPooled = null; return; }
-        if (!scanPooled || scanPooled.img !== st.scanImg) scanPooled = { img: st.scanImg, data: poolScan(st.scanImg) };
+        if (!scanPooled || scanPooled.img !== st.scanImg) scanPooled = { img: st.scanImg, data: gengaPoolScanImage(st.scanImg) };
         const src = scanPooled.data, dat = new ImageData(new Uint8ClampedArray(src.data), src.width, src.height);
         gengaKeyOutWhiteImageData(dat, st.paperWhite);
         if (scanCv.width !== dat.width || scanCv.height !== dat.height) { scanCv.width = dat.width; scanCv.height = dat.height; }
@@ -31263,6 +31264,44 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     function gengaSettingsDrawingKey(drawing) { return JSON.stringify([drawing.ref, drawing.x, drawing.y, drawing.w, drawing.h]); }
 
+    async function gengaPrepareProjectResize(gt, geometry, isClosed) {
+      const { oldPaperW, oldPaperH, newPaperW, newPaperH, offX, offY, wholeResize, resizeScale } = geometry;
+      gengaFlushPendingDrawingEncodes();
+      const uniq = new Map();
+      gengaForEachProjectDrawing(gt, function(dRaw) { if (dRaw.ref && !gengaDrawingStrokes(dRaw) && !uniq.has(gengaSettingsDrawingKey(dRaw))) uniq.set(gengaSettingsDrawingKey(dRaw), dRaw); });
+      const refMap = new Map();
+      let decodeFailures = 0;
+      for (const entry of uniq) {
+        let source = null;
+        try { source = await imageBrushReadGengaSource(gengaResolveDrawing(entry[1]), { w: oldPaperW, h: oldPaperH }); }
+        catch (error) {
+          console.error('[genga] paper re-layout: drawing unavailable', entry[0], error);
+          decodeFailures += 1;
+          continue;
+        }
+        if (isClosed()) { if (source) paintReleaseCanvas(source.image); return null; }
+        const c = document.createElement('canvas');
+        c.width = newPaperW;
+        c.height = newPaperH;
+        if (source) {
+          c.getContext('2d').drawImage(
+            source.image,
+            offX, offY,
+            oldPaperW * (wholeResize ? resizeScale : 1),
+            oldPaperH * (wholeResize ? resizeScale : 1)
+          );
+          paintReleaseCanvas(source.image);
+        }
+        refMap.set(entry[0], gengaTrimCanvasToDrawing(c));
+        paintReleaseCanvas(c);
+      }
+      if (decodeFailures) {
+        if (!isClosed()) alert(t('msg.genga.paper.resizeFailed', decodeFailures));
+        return null;
+      }
+      return refMap;
+    }
+
     async function applyGengaProjectSettings(gt, fields, preview, lifecycle) {
       const { applyBtn, firstFrameEl, minFramesEl, pwEl, phEl, fpsEl, ntscEl, note, gsWorkEl, gsEpEl, gsCutEl, gsSufEl } = fields;
       const { st, origPaperW, origPaperH, recompute, num, readResize, anchorOffset } = preview;
@@ -31292,39 +31331,8 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         offX = off.x;
         offY = off.y;
         try {
-          gengaFlushPendingDrawingEncodes();
-          const uniq = new Map();
-          gengaForEachProjectDrawing(gt, function(dRaw) { if (dRaw.ref && !gengaDrawingStrokes(dRaw) && !uniq.has(gengaSettingsDrawingKey(dRaw))) uniq.set(gengaSettingsDrawingKey(dRaw), dRaw); });
-          refMap = new Map();
-          let decodeFailures = 0;
-          for (const entry of uniq) {
-            let source = null;
-            try { source = await imageBrushReadGengaSource(gengaResolveDrawing(entry[1]), { w: oldPaperW, h: oldPaperH }); }
-            catch (error) {
-              console.error('[genga] paper re-layout: drawing unavailable', entry[0], error);
-              decodeFailures += 1;
-              continue;
-            }
-            if (isClosed()) { if (source) paintReleaseCanvas(source.image); return; }
-            const c = document.createElement('canvas');
-            c.width = newPaperW;
-            c.height = newPaperH;
-            if (source) {
-              c.getContext('2d').drawImage(
-                source.image,
-                offX, offY,
-                oldPaperW * (wholeResize ? resizeScale : 1),
-                oldPaperH * (wholeResize ? resizeScale : 1)
-              );
-              paintReleaseCanvas(source.image);
-            }
-            refMap.set(entry[0], gengaTrimCanvasToDrawing(c));
-            paintReleaseCanvas(c);
-          }
-          if (decodeFailures) {
-            if (!isClosed()) alert(t('msg.genga.paper.resizeFailed', decodeFailures));
-            return;
-          }
+          refMap = await gengaPrepareProjectResize(gt, { oldPaperW, oldPaperH, newPaperW, newPaperH, offX, offY, wholeResize, resizeScale }, isClosed);
+          if (!refMap) return;
         } finally {
           if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = t('ui.apply'); }
         }
@@ -52119,12 +52127,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         overlap.inCut && overlap.inCut.id || '', videoCutDrawingPreviewKey(overlap.inCut && overlap.inCut.id)].join(':');
     }
 
-    function renderVideoPreviewForSlot(stageEl, slot, previewKey) {
-      if (stageEl.dataset.previewKey === previewKey) {
-        refreshPreviewCameraAtFrame(stageEl);
-        return;
-      }
-      if (canvasPointerSession('conte-raster')) { state.conte.videoPreviewRebuildDeferred = true; return; }
+    function videoPreviewScreenParts(slot) {
       const cutId = slot && slot.cut ? slot.cut.id : '';
       const videoClip = videoMediaClipShownAtFrame(state.project, state.conte.videoPlayheadFrames, cutId);
       const videoClipSrc = videoClipMediaSrc(videoClip);
@@ -52158,6 +52161,16 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           '<div class="conte-camera-frame-line" aria-hidden="true"></div>',
         '</div>'
       ].join('');
+      return { screenHtml, frameOverlayHtml, paperOverlayHtml };
+    }
+
+    function renderVideoPreviewForSlot(stageEl, slot, previewKey) {
+      if (stageEl.dataset.previewKey === previewKey) {
+        refreshPreviewCameraAtFrame(stageEl);
+        return;
+      }
+      if (canvasPointerSession('conte-raster')) { state.conte.videoPreviewRebuildDeferred = true; return; }
+      const { screenHtml, frameOverlayHtml, paperOverlayHtml } = videoPreviewScreenParts(slot);
       const seekUnitKey = videoPreviewSeekUnitKeyFor(slot);
       const holder = document.createElement('div');
       holder.innerHTML = screenHtml;
@@ -54273,30 +54286,12 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       });
       return changed;
     }
-    function renderConteStillComposite(stack) {
-      if (!stack || !state.project) return;
-      const layerCanvases = Array.from(stack.children).filter(function(el) { return el.classList && el.classList.contains('video-preview-layer-canvas'); });
-      let view = stack.querySelector(':scope > canvas.conte-still-composite');
-      if (!view && !layerCanvases.length) return;
-      if (!stack.conteStillObserver) {
-        stack.conteStillObserver = new MutationObserver(function(records) {
-          if (conteStillChanges(records)) markConteStillDirty(stack);
-        });
-        stack.conteStillObserver.observe(stack, {
-          childList: true,
-          attributes: true,
-          subtree: true,
-          attributeFilter: ['style', 'width', 'height', 'data-layer-bitmap-x', 'data-layer-bitmap-y', 'data-conte-layer-id', 'data-layer-drawing-ref']
-        });
-      }
-      conteStillChanges(stack.conteStillObserver.takeRecords());
-      if (layerCanvases.some(function(canvas) { return canvas.dataset.layerPreviewDrawKey && canvas.dataset.layerPreviewPainted !== '1'; })) return;
-      const project = state.project, geometry = contePaperGeom(project);
+    function conteStillItems(project, stack, layerCanvases) {
       const slot = videoSlotAtFrame(project, state.conte.videoPlayheadFrames);
       const ownSlot = stack.dataset.cameraCutId ? videoSlotForCutCached(project, stack.dataset.cameraCutId) : slot;
       const localFrame = conteLayerEffectLocalFrame(project, ownSlot && ownSlot.cut && ownSlot.cut.id, state.conte.videoPlayheadFrames);
       const byId = contePreviewLayerMap(project, ownSlot);
-      const items = layerCanvases.map(function(el, index) {
+      return layerCanvases.map(function(el, index) {
         const id = el.dataset.conteLayerId || '';
         const layer = byId.get(id) || (findConteLayerById(project, id) || {}).layer;
         if (!layer || !el.width || !el.height) return null;
@@ -54324,6 +54319,53 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           f && [f.px, f.py, f.e.tx, f.e.ty, f.e.rot, f.e.scale, f.blur].join(',')].join('|');
         return item;
       }).filter(Boolean).sort(function(a, b) { return a.z - b.z; });
+    }
+
+    function conteStillDamageRegion(previousItems, items, plane) {
+      let region = null;
+      const remaining = new Map(previousItems.map(function(item) { return [item.el, item]; }));
+      const include = function(box) { region = paintBoxUnion(region, box); };
+      items.forEach(function(item) {
+        const old = remaining.get(item.el);
+        remaining.delete(item.el);
+        if (!old || old.key !== item.key || old.revision !== item.revision) {
+          const damage = item.el.conteStillDamage;
+          if (old && old.key === item.key && !item.fx && damage && damage.from === old.revision && damage.to === item.revision) {
+            include({ x: item.r.x + damage.rect.x, y: item.r.y + damage.rect.y, w: damage.rect.w, h: damage.rect.h });
+          } else { if (old) include(old.box); include(item.box); }
+        }
+      });
+      remaining.forEach(function(item) { include(item.box); });
+      if (!region) return { changed: false };
+      const x = Math.max(0, Math.floor(region.x - plane.x) - 2), y = Math.max(0, Math.floor(region.y - plane.y) - 2);
+      const right = Math.min(plane.w, Math.ceil(region.x + region.w - plane.x) + 2),
+        bottom = Math.min(plane.h, Math.ceil(region.y + region.h - plane.y) + 2);
+      if (right <= x || bottom <= y) {
+        return { changed: true, region: null };
+      }
+      return { changed: true, region: { x: x, y: y, w: right - x, h: bottom - y } };
+    }
+
+    function renderConteStillComposite(stack) {
+      if (!stack || !state.project) return;
+      const layerCanvases = Array.from(stack.children).filter(function(el) { return el.classList && el.classList.contains('video-preview-layer-canvas'); });
+      let view = stack.querySelector(':scope > canvas.conte-still-composite');
+      if (!view && !layerCanvases.length) return;
+      if (!stack.conteStillObserver) {
+        stack.conteStillObserver = new MutationObserver(function(records) {
+          if (conteStillChanges(records)) markConteStillDirty(stack);
+        });
+        stack.conteStillObserver.observe(stack, {
+          childList: true,
+          attributes: true,
+          subtree: true,
+          attributeFilter: ['style', 'width', 'height', 'data-layer-bitmap-x', 'data-layer-bitmap-y', 'data-conte-layer-id', 'data-layer-drawing-ref']
+        });
+      }
+      conteStillChanges(stack.conteStillObserver.takeRecords());
+      if (layerCanvases.some(function(canvas) { return canvas.dataset.layerPreviewDrawKey && canvas.dataset.layerPreviewPainted !== '1'; })) return;
+      const project = state.project, geometry = contePaperGeom(project);
+      const items = conteStillItems(project, stack, layerCanvases);
       const prev = view && view.dataset.layerBitmapX != null ? currentLayerCanvasBitmapRect(view) : null;
       const plane = conteStillPlaneFor(prev, items.map(function(item) { return item.box; }), geometry.paper);
       const oldView = view;
@@ -54336,29 +54378,14 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       let region = null;
       const oldSurface = stack.paintScratch && stack.paintScratch.preview;
       if (view === oldView && oldSurface && stack.conteStillItems) {
-        const remaining = new Map(stack.conteStillItems.map(function(item) { return [item.el, item]; }));
-        const include = function(box) { region = paintBoxUnion(region, box); };
-        items.forEach(function(item) {
-          const old = remaining.get(item.el);
-          remaining.delete(item.el);
-          if (!old || old.key !== item.key || old.revision !== item.revision) {
-            const damage = item.el.conteStillDamage;
-            if (old && old.key === item.key && !item.fx && damage && damage.from === old.revision && damage.to === item.revision) {
-              include({ x: item.r.x + damage.rect.x, y: item.r.y + damage.rect.y, w: damage.rect.w, h: damage.rect.h });
-            } else { if (old) include(old.box); include(item.box); }
-          }
-        });
-        remaining.forEach(function(item) { include(item.box); });
-        if (!region) return;
-        const x = Math.max(0, Math.floor(region.x - plane.x) - 2), y = Math.max(0, Math.floor(region.y - plane.y) - 2);
-        const right = Math.min(plane.w, Math.ceil(region.x + region.w - plane.x) + 2),
-          bottom = Math.min(plane.h, Math.ceil(region.y + region.h - plane.y) + 2);
-        if (right <= x || bottom <= y) {
+        const damage = conteStillDamageRegion(stack.conteStillItems, items, plane);
+        if (!damage.changed) return;
+        if (!damage.region) {
           items.forEach(function(item) { delete item.el.conteStillDamage; });
           stack.conteStillItems = items;
           return;
         }
-        region = { x: x, y: y, w: right - x, h: bottom - y };
+        region = damage.region;
       }
       const touchesRegion = function(item) {
         const b = item.box;
@@ -61741,20 +61768,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           applyWorkspaceLoadedProject(project, connection);
           rememberWorkspaceJsonVersion(handle, source.fileName, sourceFile);
           if (gengaAssets) {
-            for (const [ref, blob] of gengaAssets.blobs) gengaDrawStorePut(ref, blob);
-            delete gengaAssets.blobs;
-            for (const [ref, blob] of gengaAssets.audioBlobs) {
-              gengaPublishAudioSource(ref, blob);
-              persistAudioRecord('ga:' + ref, blob);
-            }
-            gengaAssets.audioBlobs.clear();
-            delete gengaAssets.audioBlobs;
-            for (const clip of gengaProjectAudioClips(project)) {
-              const entry = gengaAssets.audioById.get(clip.id);
-              if (entry) gengaAssets.audio.set(clip.ref, entry);
-            }
-            delete gengaAssets.audioById;
-            gengaWorkspaceAssets.set(project, gengaAssets);
+            publishGengaWorkspaceImportAssets(project, gengaAssets);
           }
         } else {
           state.workspaceHandle = handle;
@@ -67422,6 +67436,49 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
     }
     // ## SECTION: Project archive and explicit saves
     // EXTERNAL: On 64-bit systems V8 limits a single string to 2^29 - 24 UTF-16 code units, so one JSON string with inlined base64 media can exceed it. https://v8.github.io/api/head/classv8_1_1String.html
+    async function confirmZipSourceVersion(handle, source, owner) {
+      const initialFile = await handle.getFile();
+      assertProjectIoOwner(owner);
+      let expectedVersion = source.fileVersion;
+      if (!projectFileVersionMatches(initialFile, expectedVersion)) {
+        const choice = await askActionChoice(t('project.source.changedChoice'), [
+          { value: 'saveAs', label: t('project.source.saveAs'), primary: true },
+          { value: 'overwrite', label: t('project.source.overwrite'), danger: true },
+          { value: 'cancel', label: t('ui.cancel') }]);
+        assertProjectIoOwner(owner);
+        if (choice === 'saveAs') return 'saveAs';
+        if (choice !== 'overwrite') return false;
+        expectedVersion = projectFileVersionOf(initialFile);
+      }
+      return expectedVersion;
+    }
+
+    async function uploadRemoteProjectArchive(remote, blob, zipName, owner, markDelivery) {
+      let upload = null, failure = null;
+      try { upload = await putRemoteProjectFile(remote, blob); } catch (error) { failure = error; }
+      assertProjectIoOwner(owner);
+      if (!upload || upload.conflict) {
+        remote.status = failure ? 'failed' : 'conflict';
+        updateWorkspaceUI();
+        if (failure) console.warn('[remote] Save failed', failure);
+        const message = failure ? t(remoteTextKey(remote, 'saveFailed'), failure.message || String(failure)) : t(remoteTextKey(remote, 'conflict'));
+        const choice = await askActionChoice(message, [
+          { value: 'cancel', label: t('ui.cancel') },
+          { value: 'copy', label: t('project.remote.saveCopy'), primary: true }]);
+        assertProjectIoOwner(owner);
+        if (choice === 'copy') {
+          markDelivery();
+          const copied = await deliverBlobFile(blob, zipName, 'project');
+          if (copied) notifyWorkspaceStatus(fileDeliveryStatus(copied, zipName));
+        }
+        return false;
+      }
+      remote.etag = upload.etag;
+      remote.status = 'saved';
+      remote.at = Date.now();
+      return isDropboxRemoteUrl(remote.url) ? 'uploaded-dropbox' : 'uploaded';
+    }
+
     async function exportConteFolderZip(options) {
       if (warnIfUnfinishedEdit()) return false;
       const owner = options.owner;
@@ -67452,19 +67509,8 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           let zipBytes = 0;
           let expectedVersion = selectedVersion;
           if (reuse) {
-            const initialFile = await handle.getFile();
-            assertProjectIoOwner(owner);
-            expectedVersion = source.fileVersion;
-            if (!projectFileVersionMatches(initialFile, expectedVersion)) {
-              const choice = await askActionChoice(t('project.source.changedChoice'), [
-                { value: 'saveAs', label: t('project.source.saveAs'), primary: true },
-                { value: 'overwrite', label: t('project.source.overwrite'), danger: true },
-                { value: 'cancel', label: t('ui.cancel') }]);
-              assertProjectIoOwner(owner);
-              if (choice === 'saveAs') return 'saveAs';
-              if (choice !== 'overwrite') return false;
-              expectedVersion = projectFileVersionOf(initialFile);
-            }
+            expectedVersion = await confirmZipSourceVersion(handle, source, owner);
+            if (expectedVersion === 'saveAs' || expectedVersion === false) return expectedVersion;
           }
           const produceArchive = async function(write) {
             assertProjectIoOwner(owner);
@@ -67534,30 +67580,9 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           if (remote) {
             phase = 'upload';
             const blob = new Blob(chunks, { type: 'application/zip' });
-            let upload = null, failure = null;
-            try { upload = await putRemoteProjectFile(remote, blob); } catch (error) { failure = error; }
-            assertProjectIoOwner(owner);
-            if (!upload || upload.conflict) {
-              remote.status = failure ? 'failed' : 'conflict';
-              updateWorkspaceUI();
-              if (failure) console.warn('[remote] Save failed', failure);
-              const message = failure ? t(remoteTextKey(remote, 'saveFailed'), failure.message || String(failure)) : t(remoteTextKey(remote, 'conflict'));
-              const choice = await askActionChoice(message, [
-                { value: 'cancel', label: t('ui.cancel') },
-                { value: 'copy', label: t('project.remote.saveCopy'), primary: true }]);
-              assertProjectIoOwner(owner);
-              if (choice === 'copy') {
-                phase = 'deliver';
-                const copied = await deliverBlobFile(blob, zipName, 'project');
-                if (copied) notifyWorkspaceStatus(fileDeliveryStatus(copied, zipName));
-              }
-              return false;
-            }
-            remote.etag = upload.etag;
-            remote.status = 'saved';
-            remote.at = Date.now();
+            delivered = await uploadRemoteProjectArchive(remote, blob, zipName, owner, function() { phase = 'deliver'; });
+            if (!delivered) return false;
             savedSource = source;
-            delivered = isDropboxRemoteUrl(remote.url) ? 'uploaded-dropbox' : 'uploaded';
           }
           else if (!handle) {
             phase = 'deliver';
@@ -67725,6 +67750,24 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
     async function workspaceFileSnapshotMatches(handle, file, expectedHandle, expected) {
       return await handle.isSameEntry(expectedHandle) && file.size === expected.size && file.lastModified === expected.lastModified;
     }
+    function workspaceRetentionLedgerEntry(value, backup) {
+      if (!value || typeof value.dir !== 'string' || typeof value.fileName !== 'string') throw new Error('ledger-entry');
+      const dir = value.dir.replace(/\\/g, '/'), fileName = value.fileName;
+      if (dir.startsWith('/') || /[:\x00-\x1f]/.test(dir) || dir.split('/').some(function(part) { return part === '.' || part === '..' || part.toLowerCase() === '.moart'; })
+          || !fileName || /[\\/:\x00-\x1f]/.test(fileName) || fileName === '.' || fileName === '..') throw new Error('ledger-path');
+      const out = { dir: dir.split('/').filter(Boolean).join('/'), fileName: fileName };
+      if (backup) {
+        if (!/\.json$/i.test(fileName) || !/^[a-f0-9]{64}$/i.test(String(value.sha256 || ''))) throw new Error('ledger-backup');
+        out.sha256 = value.sha256.toLowerCase();
+        if (Number.isFinite(value.createdAt) && value.createdAt > 0) out.createdAt = value.createdAt;
+      } else {
+        if (/\.json$/i.test(fileName)) throw new Error('ledger-asset');
+        out.size = Number.isFinite(value.size) && value.size > 0 ? value.size : null;
+        out.lastModified = Number.isFinite(value.lastModified) && value.lastModified >= 0 ? value.lastModified : null;
+      }
+      return out;
+    }
+
     async function workspaceRetainSave(owner, additions, mode) {
       mode = mode === 'current' || mode === 'all' || mode === 'tiered' ? mode : 'previous';
       const stats = { mode: mode, deletedBackups: 0, deletedAssets: 0, preserved: 0, managedAssets: 0, managedBackups: 0, deferred: false, warning: '' };
@@ -67745,23 +67788,6 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         const projectId = String(owner.project && owner.project.projectId || '');
         const projectFileName = String(owner.settings.projectFileName || 'project.conte.json');
         if (!projectId || !projectFileName) throw new Error('identity');
-        const entry = function(value, backup) {
-          if (!value || typeof value.dir !== 'string' || typeof value.fileName !== 'string') throw new Error('ledger-entry');
-          const dir = value.dir.replace(/\\/g, '/'), fileName = value.fileName;
-          if (dir.startsWith('/') || /[:\x00-\x1f]/.test(dir) || dir.split('/').some(function(part) { return part === '.' || part === '..' || part.toLowerCase() === '.moart'; })
-              || !fileName || /[\\/:\x00-\x1f]/.test(fileName) || fileName === '.' || fileName === '..') throw new Error('ledger-path');
-          const out = { dir: dir.split('/').filter(Boolean).join('/'), fileName: fileName };
-          if (backup) {
-            if (!/\.json$/i.test(fileName) || !/^[a-f0-9]{64}$/i.test(String(value.sha256 || ''))) throw new Error('ledger-backup');
-            out.sha256 = value.sha256.toLowerCase();
-            if (Number.isFinite(value.createdAt) && value.createdAt > 0) out.createdAt = value.createdAt;
-          } else {
-            if (/\.json$/i.test(fileName)) throw new Error('ledger-asset');
-            out.size = Number.isFinite(value.size) && value.size > 0 ? value.size : null;
-            out.lastModified = Number.isFinite(value.lastModified) && value.lastModified >= 0 ? value.lastModified : null;
-          }
-          return out;
-        };
         const key = function(value) { return (value.dir + '/' + value.fileName).toLowerCase(); };
         const currentKey = key({ dir: '', fileName: projectFileName });
         const digest = await workspaceRetentionHash(new Blob([JSON.stringify([projectId, projectFileName])]));
@@ -67798,8 +67824,8 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
             ledger = JSON.parse(ledgerRaw);
             if (!ledger || (ledger.schema !== 1 && ledger.schema !== 2) || ledger.projectId !== projectId || ledger.projectFileName !== projectFileName
                 || !Array.isArray(ledger.assets) || !Array.isArray(ledger.backups)) throw new Error('ledger-owner');
-            ledger.assets = ledger.assets.map(function(value) { return entry(value, false); });
-            ledger.backups = ledger.backups.map(function(value) { return entry(value, true); });
+            ledger.assets = ledger.assets.map(function(value) { return workspaceRetentionLedgerEntry(value, false); });
+            ledger.backups = ledger.backups.map(function(value) { return workspaceRetentionLedgerEntry(value, true); });
             if (new Set(ledger.assets.map(key)).size !== ledger.assets.length || new Set(ledger.backups.map(key)).size !== ledger.backups.length) throw new Error('ledger-duplicates');
           } catch (error) {
             if (!error || error.name !== 'NotFoundError') throw error;
@@ -67832,7 +67858,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           };
           const newAssetKeys = new Set(), assetKeys = new Set(ledger.assets.map(key));
           for (const value of additions && Array.isArray(additions.files) ? additions.files : []) {
-            const managed = entry(value, false), id = key(managed);
+            const managed = workspaceRetentionLedgerEntry(value, false), id = key(managed);
             if (id === currentKey) throw new Error('current-json');
             if (assetKeys.has(id)) continue;
             try {
@@ -67854,7 +67880,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
             catch (error) { warn('backup-owner-unreadable'); }
             check();
             if (original && String(original.projectId || '') === projectId) {
-              const managed = entry({
+              const managed = workspaceRetentionLedgerEntry({
                 dir: backup.dir,
                 fileName: backup.fileName,
                 sha256: await workspaceRetentionHash(backup.blob),
@@ -67900,7 +67926,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
             cleanupEpoch = storageRootEpoch;
             check();
             let changed = false;
-            const backupDirs = new Set([entry({ dir: String(owner.settings.backupDir || 'backups'), fileName: 'probe.json', sha256: '0'.repeat(64) }, true).dir]);
+            const backupDirs = new Set([workspaceRetentionLedgerEntry({ dir: String(owner.settings.backupDir || 'backups'), fileName: 'probe.json', sha256: '0'.repeat(64) }, true).dir]);
             ledger.backups.forEach(function(value) { backupDirs.add(value.dir); });
             const releasedBackups = new Set(), releasedAssets = new Set();
             const verifiedKeep = new Set();
@@ -67988,7 +68014,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
               check();
               observe(parsed);
               const extra = parsed && parsed.settings && parsed.settings.localWorkspace && parsed.settings.localWorkspace.backupDir;
-              if (extra) backupDirs.add(entry({ dir: String(extra), fileName: 'probe.json', sha256: '0'.repeat(64) }, true).dir);
+              if (extra) backupDirs.add(workspaceRetentionLedgerEntry({ dir: String(extra), fileName: 'probe.json', sha256: '0'.repeat(64) }, true).dir);
               observations.push({
                 value: value,
                 handle: source.handle,
@@ -68083,6 +68109,23 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       }
       return assets;
     }
+    function publishGengaWorkspaceImportAssets(project, gengaAssets) {
+      for (const [ref, blob] of gengaAssets.blobs) gengaDrawStorePut(ref, blob);
+      delete gengaAssets.blobs;
+      for (const [ref, blob] of gengaAssets.audioBlobs) {
+        gengaPublishAudioSource(ref, blob);
+        persistAudioRecord('ga:' + ref, blob);
+      }
+      gengaAssets.audioBlobs.clear();
+      delete gengaAssets.audioBlobs;
+      for (const clip of gengaProjectAudioClips(project)) {
+        const entry = gengaAssets.audioById.get(clip.id);
+        if (entry) gengaAssets.audio.set(clip.ref, entry);
+      }
+      delete gengaAssets.audioById;
+      gengaWorkspaceAssets.set(project, gengaAssets);
+    }
+
     async function gengaPrepareWorkspaceImport(project, handle, owner) {
       const gt = project && project.gengaTimeline;
       if (!gt || !gengaCollectExternalAssets(project).length) return null;
@@ -70349,7 +70392,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       };
     }
 
-    function bindDropboxEntryList(v) {
+    function bindDropboxCutRows(v) {
       v.cutRows = function(view, query, fragment) {
         const types = ['moart', 'tvpp', 'clip'];
         const header = dropboxViewElement('div', 'es-dropbox-cut es-dropbox-cut-head', fragment);
@@ -70402,6 +70445,53 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         }
         return count;
       };
+    }
+
+    function dropboxEntryRow(v, view, entry) {
+      const folder = entry['.tag'] === 'folder', row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'es-dropbox-row';
+      row.dataset.path = entry.path_display;
+      row.classList.toggle('selected', view.selection === entry.path_display);
+      row.innerHTML = appIconSvg(folder ? 'folder' : 'file');
+      const name = document.createElement('span');
+      name.className = 'es-recent-name';
+      name.textContent = v.entryName(entry, view);
+      const meta = document.createElement('span');
+      meta.className = 'es-recent-meta';
+      meta.textContent = folder ? '' : String(entry.name).split('.').pop().toUpperCase();
+      const date = document.createElement('span');
+      date.className = 'es-dropbox-date';
+      date.textContent = !folder && entry.server_modified ? new Date(entry.server_modified).toLocaleDateString() : '';
+      row.title = (entry.path_display || entry.name) + (date.textContent ? '\n' + new Date(entry.server_modified).toLocaleString() : '');
+      row.append(name, meta, date);
+      if (folder) row.setAttribute('aria-pressed', String(view.selection === entry.path_display));
+      if (folder) row.onkeydown = function(event) {
+        if (event.key === 'Enter' && v.canOpen()) {
+          event.preventDefault();
+          renderProjectStartDropbox({ path: entry.path_display, indexed: false });
+        }
+      };
+      row.onclick = function() {
+        if (!v.canOpen()) return;
+        if (folder && v.selection === entry.path_display) {
+          renderProjectStartDropbox({ path: entry.path_display, indexed: false });
+          return;
+        }
+        v.selection = entry.path_display;
+        v.remember();
+        for (const item of v.list.querySelectorAll('.es-dropbox-row')) {
+          item.classList.toggle('selected', item === row);
+          if (item.hasAttribute('aria-pressed')) item.setAttribute('aria-pressed', String(item === row));
+        }
+        if (folder) v.update();
+        else v.open(entry);
+      };
+      return row;
+    }
+
+    function bindDropboxEntryList(v) {
+      bindDropboxCutRows(v);
       v.entryName = function(entry, view) {
         return view.indexed ? dropboxRelativePath(entry, view.path) : entry.name;
       };
@@ -70434,46 +70524,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         const fragment = document.createDocumentFragment();
         const cutCount = view.cuts && view.stage !== '?' ? v.cutRows(view, query, fragment) : 0;
         shown.forEach(function(entry) {
-          const folder = entry['.tag'] === 'folder', row = document.createElement('button');
-          row.type = 'button';
-          row.className = 'es-dropbox-row';
-          row.dataset.path = entry.path_display;
-          row.classList.toggle('selected', view.selection === entry.path_display);
-          row.innerHTML = appIconSvg(folder ? 'folder' : 'file');
-          const name = document.createElement('span');
-          name.className = 'es-recent-name';
-          name.textContent = v.entryName(entry, view);
-          const meta = document.createElement('span');
-          meta.className = 'es-recent-meta';
-          meta.textContent = folder ? '' : String(entry.name).split('.').pop().toUpperCase();
-          const date = document.createElement('span');
-          date.className = 'es-dropbox-date';
-          date.textContent = !folder && entry.server_modified ? new Date(entry.server_modified).toLocaleDateString() : '';
-          row.title = (entry.path_display || entry.name) + (date.textContent ? '\n' + new Date(entry.server_modified).toLocaleString() : '');
-          row.append(name, meta, date);
-          if (folder) row.setAttribute('aria-pressed', String(view.selection === entry.path_display));
-          if (folder) row.onkeydown = function(event) {
-            if (event.key === 'Enter' && v.canOpen()) {
-              event.preventDefault();
-              renderProjectStartDropbox({ path: entry.path_display, indexed: false });
-            }
-          };
-          row.onclick = function() {
-            if (!v.canOpen()) return;
-            if (folder && v.selection === entry.path_display) {
-              renderProjectStartDropbox({ path: entry.path_display, indexed: false });
-              return;
-            }
-            v.selection = entry.path_display;
-            v.remember();
-            for (const item of v.list.querySelectorAll('.es-dropbox-row')) {
-              item.classList.toggle('selected', item === row);
-              if (item.hasAttribute('aria-pressed')) item.setAttribute('aria-pressed', String(item === row));
-            }
-            if (folder) v.update();
-            else v.open(entry);
-          };
-          fragment.appendChild(row);
+          fragment.appendChild(dropboxEntryRow(v, view, entry));
         });
         if (!shown.length && !cutCount) {
           const empty = document.createElement('div');
@@ -70766,6 +70817,45 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         }
       }
     }
+    async function searchDropboxWorkFiles(v, job, key, query) {
+      const { target, controller, owns } = job;
+      v.partial = !!query;
+      v.paintIndex([], false, target.path);
+      if (!query) return;
+      if (target.searchInput) await new Promise(function(resolve) {
+        const timer = setTimeout(resolve, 200);
+        controller.signal.addEventListener('abort', function() {
+          clearTimeout(timer);
+          resolve();
+        }, { once: true });
+      });
+      if (!owns()) return;
+      const matches = new Map();
+      if (v.cutCache?.key === key) {
+        for (const set of [v.cutCache.files, v.cutCache.deferred]) for (const [k, e] of set)
+        if (k.slice(key.length + 1).includes(query)) matches.set(k, e);
+        if (matches.size) v.paintIndex(matches.values(), false);
+      }
+      await dropboxRequest(function(signal) {
+        return dropboxFindWorkFiles(target.path, query, signal, function(files) {
+          if (!owns() || !files.length) return;
+          for (const e of files) matches.set(e.path_display.toLowerCase(), e);
+          v.paintIndex(matches.values(), false);
+        }, v, target.refresh);
+      }, controller.signal, 60000, 'dropbox.indexTimeout');
+    }
+
+    function persistDropboxIndex(owner, account, key, result) {
+      const compact = Array.from(result.entries, function(pair) {
+        const e = pair[1];
+        return [pair[0], { '.tag': 'file', name: e.name, path_display: e.path_display, server_modified: e.server_modified }];
+      });
+      dropboxIndexStorage(owner, function(records) {
+        if (dropboxAccount() !== account) return;
+        return [{ path: key, entries: compact, cursor: result.cursor }].concat(records.filter(function(row) { return row.path !== key; })).slice(0, 8);
+      });
+    }
+
     async function loadDropboxIndex(v, job, work) {
       const { target, controller, current, owns } = job;
       const account = v.account, indexes = account.indexes;
@@ -70790,31 +70880,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const partialEntries = cuts ? cuts.files : new Map();
       try {
         if (!cuts && (!query || !target.exact && (!previous || target.refresh || Date.now() - previous.at >= 30000))) {
-          v.partial = !!query;
-          v.paintIndex([], false, target.path);
-          if (!query) return;
-          if (target.searchInput) await new Promise(function(resolve) {
-            const timer = setTimeout(resolve, 200);
-            controller.signal.addEventListener('abort', function() {
-              clearTimeout(timer);
-              resolve();
-            }, { once: true });
-          });
-          if (!owns()) return;
-          const matches = new Map();
-          if (v.cutCache?.key === key) {
-            for (const set of [v.cutCache.files, v.cutCache.deferred]) for (const [k, e] of set)
-            if (k.slice(key.length + 1).includes(query)) matches.set(k, e);
-            if (matches.size) v.paintIndex(matches.values(), false);
-          }
-          await dropboxRequest(function(signal) {
-            return dropboxFindWorkFiles(target.path, query, signal, function(files) {
-              if (!owns() || !files.length) return;
-              for (const e of files) matches.set(e.path_display.toLowerCase(), e);
-              v.paintIndex(matches.values(), false);
-            }, v, target.refresh);
-          }, controller.signal, 60000, 'dropbox.indexTimeout');
-          return;
+          return await searchDropboxWorkFiles(v, job, key, query);
         }
         const initial = cuts ? (cuts.files.size || !same || !v.cuts ? cuts.files.values() : v.entries)
           : previous ? previous.entries.values() : same ? v.entries : [];
@@ -70904,14 +70970,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         indexes.set(key, { ...result, at: Date.now() });
         if (indexes.size > 8) indexes.delete(indexes.keys().next().value);
         if (owner) {
-          const compact = Array.from(result.entries, function(pair) {
-            const e = pair[1];
-            return [pair[0], { '.tag': 'file', name: e.name, path_display: e.path_display, server_modified: e.server_modified }];
-          });
-          dropboxIndexStorage(owner, function(records) {
-            if (dropboxAccount() !== account) return;
-            return [{ path: key, entries: compact, cursor: result.cursor }].concat(records.filter(function(row) { return row.path !== key; })).slice(0, 8);
-          });
+          persistDropboxIndex(owner, account, key, result);
         }
       } finally {
         clearTimeout(pendingPaint);
@@ -82466,6 +82525,80 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       }
       return [holes, n ? tot / n : 0];
     }
+    async function c2fRecoverTileAlpha(body, b, geometry, spans, learnedPhase) {
+      const { bw, bh, vw, cols } = geometry;
+      const pad = function(u8) {
+        if (u8.length >= bw * bh) return u8;
+        const p = new Uint8Array(bw * bh);
+        p.set(u8.subarray(0, Math.min(u8.length, bw * bh)));
+        return p;
+      };
+      let s = b.stream;
+      const real = c2fRealLen(s);
+      const truncated = real < s.length - 8;
+      if (truncated) s = s.subarray(0, real);
+      const cy = Math.floor(b.idx / cols) * bh;
+      const cx = (b.idx % cols) * bw;
+      const raw0 = await c2fInflatePartial(s);
+      let best = raw0.length ? pad(raw0) : null;
+      let bestLen = raw0.length;
+      let bestSc = best ? c2fScore(best, bw, bh, vw, spans, cy, cx) : null;
+      const planeNeed = b.plane;
+      if (bestLen < planeNeed && b.clen > 0) {
+        const found = c2fPhaseCandidates(body, b.at, b.abs, Math.min(b.clen + 8192, body.length - b.at));
+        const phases = (learnedPhase >= 0) ? [learnedPhase].concat(found) : found;
+        for (let pi = 0; pi < phases.length && bestLen < planeNeed; pi += 1) {
+          const cleaned = c2fStripPeriodic(body, b.at, b.abs, b.clen, phases[pi]);
+          const got = await c2fInflatePartial(cleaned);
+          if (got.length > bestLen) {
+            const arr = pad(got);
+            bestSc = c2fScore(arr, bw, bh, vw, spans, cy, cx);
+            best = arr; bestLen = got.length;
+            if (bestLen >= planeNeed) learnedPhase = phases[pi];
+          }
+        }
+      }
+      for (let X = 2; bestLen < planeNeed && X + 4 <= s.length; X += 1) {
+        if (s[X] || s[X + 1] || s[X + 2]) continue;
+        const cand = new Uint8Array(s.length - 4);
+        cand.set(s.subarray(0, X));
+        cand.set(s.subarray(X + 4), X);
+        const got = await c2fInflatePartial(cand);
+        if (!got.length) continue;
+        const arr = pad(got);
+        const sc = c2fScore(arr, bw, bh, vw, spans, cy, cx);
+        const better = !bestSc
+          || (sc[0] < bestSc[0])
+          || (sc[0] === bestSc[0] && spans && sc[1] < bestSc[1] - 0.005)
+          || (sc[0] === bestSc[0] && !spans && got.length > bestLen);
+        if (better) { bestSc = sc; best = arr; bestLen = got.length; }
+      }
+      return { best, bestLen, learnedPhase, truncated, streamLength: s.length, cx, cy };
+    }
+
+    function c2fFillGapTiles(canvas, blocks, gaps, geometry) {
+      const { bw, bh, cols, stride } = geometry;
+      const filled = [];
+      const okIdx = [];
+      for (let i = 0; i < blocks.length; i += 1) {
+        if (blocks[i].w === bw && blocks[i].h === bh && gaps.indexOf(blocks[i].idx) < 0) okIdx.push(blocks[i].idx);
+      }
+      for (let g = 0; g < gaps.length && okIdx.length; g += 1) {
+        const idx = gaps[g];
+        let src = okIdx[0];
+        for (let k = 1; k < okIdx.length; k += 1) {
+          if (Math.abs(okIdx[k] - idx) < Math.abs(src - idx)) src = okIdx[k];
+        }
+        const sx = (src % cols) * bw, sy = Math.floor(src / cols) * bh;
+        const dx = (idx % cols) * bw, dy = Math.floor(idx / cols) * bh;
+        for (let r = 0; r < bh; r += 1) {
+          canvas.set(canvas.subarray((sy + r) * stride + sx, (sy + r) * stride + sx + bw), (dy + r) * stride + dx);
+        }
+        filled.push(idx);
+      }
+      return filled;
+    }
+
     async function c2fDecodeTip(layerBytes, refAlpha, opts) {
       const chunks = c2fChunks(layerBytes);
       let body = null, bodyAt = 0;
@@ -82487,86 +82620,28 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const spans = (refAlpha && refAlpha.length >= size.w * size.h)
         ? c2fRefSpans(refAlpha, size.w, size.h) : null;
       const vw = Math.min(bw, size.w);
-      const pad = function(u8) {
-        if (u8.length >= bw * bh) return u8;
-        const p = new Uint8Array(bw * bh);
-        p.set(u8.subarray(0, Math.min(u8.length, bw * bh)));
-        return p;
-      };
       for (let i = 0; i < blocks.length; i += 1) {
         const b = blocks[i];
         if (b.w !== bw || b.h !== bh) continue;
-        let s = b.stream;
-        const real = c2fRealLen(s);
-        if (real < s.length - 8) { truncated.push(b.idx); s = s.subarray(0, real); }
-        const cy = Math.floor(b.idx / cols) * bh;
-        const cx = (b.idx % cols) * bw;
-        const raw0 = await c2fInflatePartial(s);
-        let best = raw0.length ? pad(raw0) : null;
-        let bestLen = raw0.length;
-        let bestSc = best ? c2fScore(best, bw, bh, vw, spans, cy, cx) : null;
+        const recovered = await c2fRecoverTileAlpha(body, b, { bw, bh, vw, cols }, spans, learnedPhase);
+        learnedPhase = recovered.learnedPhase;
+        if (recovered.truncated) truncated.push(b.idx);
+        const { best, bestLen, streamLength, cx, cy } = recovered;
         const planeNeed = b.plane;
-        if (bestLen < planeNeed && b.clen > 0) {
-          const found = c2fPhaseCandidates(body, b.at, b.abs, Math.min(b.clen + 8192, body.length - b.at));
-          const phases = (learnedPhase >= 0) ? [learnedPhase].concat(found) : found;
-          for (let pi = 0; pi < phases.length && bestLen < planeNeed; pi += 1) {
-            const cleaned = c2fStripPeriodic(body, b.at, b.abs, b.clen, phases[pi]);
-            const got = await c2fInflatePartial(cleaned);
-            if (got.length > bestLen) {
-              const arr = pad(got);
-              bestSc = c2fScore(arr, bw, bh, vw, spans, cy, cx);
-              best = arr; bestLen = got.length;
-              if (bestLen >= planeNeed) learnedPhase = phases[pi];
-            }
-          }
-        }
-        for (let X = 2; bestLen < planeNeed && X + 4 <= s.length; X += 1) {
-          if (s[X] || s[X + 1] || s[X + 2]) continue;
-          const cand = new Uint8Array(s.length - 4);
-          cand.set(s.subarray(0, X));
-          cand.set(s.subarray(X + 4), X);
-          const got = await c2fInflatePartial(cand);
-          if (!got.length) continue;
-          const arr = pad(got);
-          const sc = c2fScore(arr, bw, bh, vw, spans, cy, cx);
-          const better = !bestSc
-            || (sc[0] < bestSc[0])
-            || (sc[0] === bestSc[0] && spans && sc[1] < bestSc[1] - 0.005)
-            || (sc[0] === bestSc[0] && !spans && got.length > bestLen);
-          if (better) { bestSc = sc; best = arr; bestLen = got.length; }
-        }
         if (!best || bestLen < planeNeed) {
           if (truncated.indexOf(b.idx) < 0) failed.push(b.idx);
           console.warn('[c2f] Tile ' + b.idx + ' partly decoded: ' + bestLen + 'B of ' + planeNeed
-            + 'B alpha (stream ' + s.length + 'B, all marker candidates tried)');
+            + 'B alpha (stream ' + streamLength + 'B, all marker candidates tried)');
           continue;
         }
         for (let r = 0; r < bh; r += 1) {
           canvas.set(best.subarray(r * bw, r * bw + bw), (cy + r) * stride + cx);
         }
       }
-      const filled = [];
       const maxFill = (opts && Number(opts.fillGapsFromTiles)) || 0;
-      const gapsAll = [].concat(truncated, failed);
-      if (maxFill > 0 && gapsAll.length && gapsAll.length <= maxFill) {
-        const okIdx = [];
-        for (let i = 0; i < blocks.length; i += 1) {
-          if (blocks[i].w === bw && blocks[i].h === bh && gapsAll.indexOf(blocks[i].idx) < 0) okIdx.push(blocks[i].idx);
-        }
-        for (let g = 0; g < gapsAll.length && okIdx.length; g += 1) {
-          const idx = gapsAll[g];
-          let src = okIdx[0];
-          for (let k = 1; k < okIdx.length; k += 1) {
-            if (Math.abs(okIdx[k] - idx) < Math.abs(src - idx)) src = okIdx[k];
-          }
-          const sx = (src % cols) * bw, sy = Math.floor(src / cols) * bh;
-          const dx = (idx % cols) * bw, dy = Math.floor(idx / cols) * bh;
-          for (let r = 0; r < bh; r += 1) {
-            canvas.set(canvas.subarray((sy + r) * stride + sx, (sy + r) * stride + sx + bw), (dy + r) * stride + dx);
-          }
-          filled.push(idx);
-        }
-      }
+      const gaps = truncated.concat(failed);
+      const filled = maxFill > 0 && gaps.length && gaps.length <= maxFill
+        ? c2fFillGapTiles(canvas, blocks, gaps, { bw, bh, cols, stride }) : [];
       const alpha = new Uint8Array(size.w * size.h);
       for (let r = 0; r < size.h; r += 1) {
         alpha.set(canvas.subarray(r * stride, r * stride + size.w), r * size.w);
@@ -105609,25 +105684,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         };
       } catch (error) { await dispose(); throw error; }
     }
-    async function runWebCodecsExport(spec, onStatus) {
-      if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') throw new Error(t('msg.export.noWebCodecs'));
-      const outW = spec.outW,
-        outH = spec.outH,
-        fps = spec.fps,
-        bitrate = spec.bitrate,
-        sampleRate = spec.sampleRate,
-        hasAudio = spec.hasAudio;
-      checkMediaOutputCanvas(outW, outH);
-      const queueLimit = mediaOutputQueueLimit(mediaOutputLimits.videoQueue, outW, outH);
-      let encErr = null, outputBytes = 0, closed = false, muxer = null, canvas = null;
-      const control = {
-        shouldCancel: function() { return closed || Boolean(spec.shouldCancel && spec.shouldCancel()); },
-        error: function() { return encErr || (muxer && muxer.error); },
-        progress: function() { return outputBytes + (muxer ? muxer.written : 0); },
-        drain: async function() { if (muxer) await muxer.drain(); }
-      };
-      checkMediaExport(control);
-      if (hasAudio && (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined')) throw new Error(t('msg.export.noAudioVideoEncoder'));
+    async function pickWebCodecsConfig(spec, control) {
+      const { outW, outH, fps, bitrate, sampleRate, hasAudio } = spec;
       const supportCache = spec.configSupportCache || null;
       const pickVideoCfg = async function(cands, isAvc) {
         for (let i = 0; i < cands.length; i += 1) {
@@ -105678,6 +105736,28 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       if (!vCfg) throw new Error(t(spec.noEncoderErrorKey));
       const muxVideoCodec = wantMp4 ? 'avc' : (vCfg.codec.indexOf('vp09') === 0 ? 'vp9' : 'vp8');
+      return { wantMp4, vCfg, aCodec, muxVideoCodec };
+    }
+
+    async function runWebCodecsExport(spec, onStatus) {
+      if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') throw new Error(t('msg.export.noWebCodecs'));
+      const outW = spec.outW,
+        outH = spec.outH,
+        fps = spec.fps,
+        sampleRate = spec.sampleRate,
+        hasAudio = spec.hasAudio;
+      checkMediaOutputCanvas(outW, outH);
+      const queueLimit = mediaOutputQueueLimit(mediaOutputLimits.videoQueue, outW, outH);
+      let encErr = null, outputBytes = 0, closed = false, muxer = null, canvas = null;
+      const control = {
+        shouldCancel: function() { return closed || Boolean(spec.shouldCancel && spec.shouldCancel()); },
+        error: function() { return encErr || (muxer && muxer.error); },
+        progress: function() { return outputBytes + (muxer ? muxer.written : 0); },
+        drain: async function() { if (muxer) await muxer.drain(); }
+      };
+      checkMediaExport(control);
+      if (hasAudio && (typeof AudioEncoder === 'undefined' || typeof AudioData === 'undefined')) throw new Error(t('msg.export.noAudioVideoEncoder'));
+      const { wantMp4, vCfg, aCodec, muxVideoCodec } = await pickWebCodecsConfig(spec, control);
       if (spec.onPrepared) spec.onPrepared();
       let audioBuffer = null, audioEncoder = null, videoEncoder = null, audioAt = 0;
       const audioCache = new Map();
@@ -112977,6 +113057,37 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
 
     // ## SECTION: Animation batch export planning and rendering
+    function gengaAppendBatchExposureItems(items, layer, visible, { label, identityPrefix = label, plate = false }) {
+      const base = visible.filter(function(m) { return !m.revisionKey; });
+      const revisions = visible.filter(function(m) { return m.revisionKey; });
+      const hasArt = function(member, frame) {
+        return gengaDrawingHasArt(gengaExposureArtworkAt(member, frame));
+      };
+      let pos = 0;
+      gengaSortedExposures(layer).forEach(function(exp) {
+        const startFrame = exp.startFrame;
+        if (!visible.some(function(m) { return hasArt(m, startFrame); })) return;
+        pos += 1;
+        const numberRaw = gengaLayerCel(layer, exp)?.name ?? gengaExposureExplicitName(layer, exp) ?? String(pos);
+        const identity = identityPrefix + ':' + gengaExposureCelKey(layer, exp);
+        if (base.some(function(m) { return hasArt(m, startFrame); })) {
+          const item = { label, numberRaw, identity, startFrame, members: base };
+          if (plate) item.plate = true;
+          items.push(item);
+        }
+        revisions.forEach(function(member) {
+          const revisionSuffix = String(member.revisionSuffix || member.revisionKey || '').trim();
+          if (!revisionSuffix || !hasArt(member, startFrame)) return;
+          const item = {
+            label, numberRaw, identity: identity + ':rev:' + member.id, startFrame,
+            members: [member], revisionSuffix, revisionKey: member.revisionKey
+          };
+          if (plate) item.plate = true;
+          items.push(item);
+        });
+      });
+    }
+
     function gengaBatchExportItems(gt) {
       gengaFlushPendingDrawingEncodes();
       const layers = (gt && gt.layers) || [];
@@ -112991,9 +113102,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const tags = gengaLayerTags(gt);
       const items = [];
       const warnings = [];
-      const memberHasDraw = function(m, startFrame) {
-        return gengaDrawingHasArt(gengaExposureArtworkAt(m, startFrame));
-      };
       const celGroups = [];
       const gidIndex = {};
       layers.forEach(function(l) {
@@ -113013,79 +113121,15 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const stackMembers = grp.members.slice().reverse();
         const visibleAll = stackMembers.filter(function(m) { return gengaLayerEffVisible(m, gt); });
         if (!visibleAll.length) return;
-        const visibleMembers = visibleAll.filter(function(m) { return !m.revisionKey; });
-        const revisionMembers = visibleAll.filter(function(m) { return m.revisionKey; });
-        const exps = gengaSortedExposures(rep);
-        let pos = 0;
-        exps.forEach(function(repExp) {
-          if (!visibleAll.some(function(m) { return memberHasDraw(m, repExp.startFrame); })) return;
-          pos += 1;
-          const number = gengaLayerCel(rep, repExp)?.name ?? gengaExposureExplicitName(rep, repExp) ?? String(pos);
-          const identity = label + ':' + gengaExposureCelKey(rep, repExp);
-          if (visibleMembers.some(function(m) { return memberHasDraw(m, repExp.startFrame); })) {
-            items.push({
-              label: label,
-              numberRaw: number,
-              identity: identity,
-              startFrame: repExp.startFrame,
-              members: visibleMembers
-            });
-          }
-          revisionMembers.forEach(function(rm) {
-            if (!memberHasDraw(rm, repExp.startFrame)) return;
-            const suffix = String(rm.revisionSuffix || rm.revisionKey || '').trim();
-            if (!suffix) return;
-            items.push({
-              label: label,
-              numberRaw: number,
-              identity: identity + ':rev:' + rm.id,
-              startFrame: repExp.startFrame,
-              members: [rm],
-              revisionSuffix: suffix,
-              revisionKey: rm.revisionKey
-            });
-          });
-        });
+        gengaAppendBatchExposureItems(items, rep, visibleAll, { label });
       });
       const bgBottomUp = layers.slice().reverse().filter(function(l) { return l.role === 'bgbook'; });
       bgBottomUp.forEach(function(l) {
         const allMembers = (artMembers.get(l.id) || [l]).slice().reverse();
         const visible = allMembers.filter(function(m) { return gengaLayerEffVisible(m, gt); });
-        const baseMembers = visible.filter(function(m) { return !m.revisionKey; });
-        const revisions = visible.filter(function(m) { return m.revisionKey; });
         const label = sheetLabels.byId[l.id];
         if (!label || !visible.length) return;
-        let pos = 0;
-        gengaSortedExposures(l).forEach(function(exp) {
-          if (!visible.some(function(m) { return memberHasDraw(m, exp.startFrame); })) return;
-          pos += 1;
-          const number = gengaLayerCel(l, exp)?.name ?? gengaExposureExplicitName(l, exp) ?? String(pos);
-          const identity = l.id + ':' + gengaExposureCelKey(l, exp);
-          if (baseMembers.some(function(m) { return memberHasDraw(m, exp.startFrame); })) {
-            items.push({
-              label: label,
-              numberRaw: number,
-              identity: identity,
-              startFrame: exp.startFrame,
-              members: baseMembers,
-              plate: true
-            });
-          }
-          revisions.forEach(function(m) {
-            const suffix = String(m.revisionSuffix || m.revisionKey || '').trim();
-            if (!suffix || !memberHasDraw(m, exp.startFrame)) return;
-            items.push({
-              label: label,
-              numberRaw: number,
-              identity: identity + ':rev:' + m.id,
-              startFrame: exp.startFrame,
-              members: [m],
-              plate: true,
-              revisionSuffix: suffix,
-              revisionKey: m.revisionKey
-            });
-          });
-        });
+        gengaAppendBatchExposureItems(items, l, visible, { label, identityPrefix: l.id, plate: true });
       });
       return { items: items, warnings: warnings };
     }
@@ -138642,6 +138686,151 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       ctx.restore();
     }
+    function gengaDrawPreviewCameraOverlay(ctx, view) {
+      const { gt, W, H, frame, scale, ox, oy } = view;
+      const SC = function(px2, py2) { return { x: ox + px2 * scale, y: oy + py2 * scale }; };
+      const bcam = gt.camera;
+      const wcam = canvasPointerSession('genga-camera') ? canvasPointerSession('genga-camera').live : (state.genga.camFxLive || gengaCameraWorkAt(gt, frame));
+      const camEdit = (state.paint.editTool === 'camera');
+      const corners = cameraRectCorners(wcam).map(function(pt) { return SC(pt.x, pt.y); });
+      const camCornerMarks = function() {
+        const e01 = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y);
+        const e12 = Math.hypot(corners[2].x - corners[1].x, corners[2].y - corners[1].y);
+        const baseLen = cameraBracketArms(e01, e12).base;
+        ctx.beginPath();
+        for (let i = 0; i < 4; i++) {
+          const c = corners[i], nb = [corners[(i + 1) % 4], corners[(i + 3) % 4]];
+          for (let j = 0; j < 2; j++) {
+            const n = nb[j],
+              dx = n.x - c.x,
+              dy = n.y - c.y,
+              d = Math.hypot(dx, dy) || 1,
+              len = Math.min(baseLen, d * CAMERA_BRACKET.edgeCap);
+            ctx.moveTo(c.x, c.y);
+            ctx.lineTo(c.x + dx / d * len, c.y + dy / d * len);
+          }
+        }
+        ctx.stroke();
+      };
+      ctx.save();
+      const camLevel = cameraFrameLevel(state.genga.camFrame), camShow = camEdit || camLevel > 0;
+      if (camLevel === 2) {
+        const cvr2 = gengaViewCoverRect(W, H);
+        ctx.beginPath();
+        ctx.rect(cvr2.x, cvr2.y, cvr2.w, cvr2.h);
+        ctx.moveTo(corners[0].x, corners[0].y);
+        ctx.lineTo(corners[1].x, corners[1].y);
+        ctx.lineTo(corners[2].x, corners[2].y);
+        ctx.lineTo(corners[3].x, corners[3].y);
+        ctx.closePath();
+        ctx.fillStyle = CAMERA_DIM_FILL;
+        ctx.fill('evenodd');
+      }
+      if (camShow) {
+        ctx.strokeStyle = CAMERA_BASE_EDGE.color;
+        ctx.lineWidth = CAMERA_BASE_EDGE.width;
+        ctx.strokeRect(ox + bcam.x * scale, oy + bcam.y * scale, bcam.w * scale, bcam.h * scale);
+        ctx.strokeStyle = CAMERA_BOX_EDGE.color;
+        ctx.lineWidth = CAMERA_BOX_EDGE.w;
+        ctx.beginPath();
+        ctx.moveTo(corners[0].x, corners[0].y);
+        for (let ci = 1; ci < 4; ci += 1) ctx.lineTo(corners[ci].x, corners[ci].y);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.strokeStyle = CAMERA_RED;
+        ctx.lineWidth = CAMERA_BRACKET.width;
+        camCornerMarks();
+      }
+      if (camEdit) {
+        const camPathKeys = gengaCamOverlayKeyframes(gt);
+        state.genga.camKeyCenterScreenCache = [];
+        state.genga.camKeyScreenCacheSig = gengaCameraKeyframeSignature(gt);
+        if (camPathKeys.length >= 2) {
+          const pts = camPathKeys.map(function(k) { const c = cameraRectCenter(gengaCamKfRect(k)); return SC(c.x, c.y); });
+          state.genga.camKeyCenterScreenCache = camPathKeys.map(function(k, i) { return { frame: Math.max(1, Math.round(Number(k.frame) || 1)), point: pts[i] }; });
+          ctx.save();
+          const traj = cameraTrajectorySamples(
+            camPathKeys.map(function(k) { return k.frame; }),
+            function(f) { const c = cameraRectCenter(gengaCamRectAtFromKeys(camPathKeys, wcam, f)); return SC(c.x, c.y); }
+          );
+          const linePts = traj.length ? traj : pts;
+          ctx.strokeStyle = CAMERA_PATH.color;
+          ctx.lineWidth = CAMERA_PATH.width;
+          ctx.setLineDash(CAMERA_PATH.dash.slice());
+          ctx.lineCap = CAMERA_PATH.cap;
+          ctx.beginPath();
+          linePts.forEach(function(p, i) { if (i) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y); });
+          ctx.stroke();
+          ctx.setLineDash([]);
+          const curLocalT = gengaCurrentFrame();
+          pts.forEach(function(p, i) {
+            const sel = gengaCamKeyVivid(camPathKeys[i].frame, curLocalT);
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, cameraKeyMarkerSize(i, pts.length, sel) / 2, 0, Math.PI * 2);
+            ctx.fillStyle = cameraKeyMarkerFill(i, pts.length, sel);
+            ctx.strokeStyle = CAMERA_MARK.keyDotStroke.color;
+            ctx.lineWidth = sel ? CAMERA_MARK.keyDotStroke.vivid : CAMERA_MARK.keyDotStroke.rest;
+            ctx.fill();
+            ctx.stroke();
+          });
+          ctx.restore();
+        }
+      }
+      if (camEdit) {
+        const center = SC(cameraRectCenter(wcam).x, cameraRectCenter(wcam).y);
+        const rightMidP = cameraRectLocalToPaper(wcam, wcam.w / 2, 0), rightMid = SC(rightMidP.x, rightMidP.y);
+        const rhP = gengaCamRotateHandlePaper(wcam, scale), rh = SC(rhP.x, rhP.y);
+        const curLocal = gengaCurrentFrame();
+        const camKeysC = gengaCamKeyframes(gt);
+        const curIdxC = camKeysC.findIndex(function(k) { return Math.round(Number(k.frame) || 1) === curLocal; });
+        const centerColor = (camKeysC.length >= 2 && curIdxC >= 0) ? cameraKeyColor(curIdxC, camKeysC.length) : CAMERA_RED;
+        ctx.strokeStyle = CAMERA_RED;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(rightMid.x, rightMid.y);
+        ctx.lineTo(rh.x, rh.y);
+        ctx.stroke();
+        corners.forEach(function(pt) {
+          const M = CAMERA_MARK.corner, s = M.size;
+          ctx.fillStyle = M.fill;
+          ctx.strokeStyle = M.stroke;
+          ctx.lineWidth = M.w;
+          ctx.beginPath();
+          ctx.rect(pt.x - s / 2, pt.y - s / 2, s, s);
+          ctx.fill();
+          ctx.stroke();
+        });
+        ctx.beginPath();
+        ctx.arc(rh.x, rh.y, CAMERA_MARK.rotate.size / 2, 0, Math.PI * 2);
+        ctx.fillStyle = CAMERA_MARK.rotate.fill;
+        ctx.strokeStyle = CAMERA_MARK.rotate.stroke;
+        ctx.lineWidth = CAMERA_MARK.rotate.w;
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, CAMERA_MARK.centre.size / 2, 0, Math.PI * 2);
+        ctx.fillStyle = centerColor;
+        ctx.strokeStyle = CAMERA_MARK.centre.stroke;
+        ctx.lineWidth = CAMERA_MARK.centre.w;
+        ctx.fill();
+        ctx.stroke();
+        const camKeyHandles = gengaCamKeyHandleScreens(gt, SC);
+        state.genga.camKeyHandleScreenCache = camKeyHandles;
+        camKeyHandles.forEach(function(h) {
+          const isCur = gengaCamKeyVivid(h.keyframe.frame, curLocal);
+          const kh = cameraKeyHandleStyle(isCur), sz = kh.size;
+          ctx.fillStyle = cameraKeyMarkerFill(h.index, camKeyHandles.length, isCur);
+          ctx.strokeStyle = kh.stroke;
+          ctx.lineWidth = kh.width;
+          ctx.beginPath();
+          ctx.rect(h.point.x - sz / 2, h.point.y - sz / 2, sz, sz);
+          ctx.fill();
+          ctx.stroke();
+        });
+      } else { state.genga.camKeyHandleScreenCache = []; state.genga.camKeyCenterScreenCache = []; }
+      ctx.restore();
+    }
+
     function gengaDrawPreviewOverlays(ctx, view) {
       const { gt, W, H, pw, ph, frame, scale, dw, dh, ox, oy } = view;
       if (paintFillInspectionCurrent()) {
@@ -138663,149 +138852,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           ctx.restore();
         }
       }
-      {
-        const SC = function(px2, py2) { return { x: ox + px2 * scale, y: oy + py2 * scale }; };
-        const bcam = gt.camera;
-        const wcam = canvasPointerSession('genga-camera') ? canvasPointerSession('genga-camera').live : (state.genga.camFxLive || gengaCameraWorkAt(gt, frame));
-        const camEdit = (state.paint.editTool === 'camera');
-        const corners = cameraRectCorners(wcam).map(function(pt) { return SC(pt.x, pt.y); });
-        const camCornerMarks = function() {
-          const e01 = Math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y);
-          const e12 = Math.hypot(corners[2].x - corners[1].x, corners[2].y - corners[1].y);
-          const baseLen = cameraBracketArms(e01, e12).base;
-          ctx.beginPath();
-          for (let i = 0; i < 4; i++) {
-            const c = corners[i], nb = [corners[(i + 1) % 4], corners[(i + 3) % 4]];
-            for (let j = 0; j < 2; j++) {
-              const n = nb[j],
-                dx = n.x - c.x,
-                dy = n.y - c.y,
-                d = Math.hypot(dx, dy) || 1,
-                len = Math.min(baseLen, d * CAMERA_BRACKET.edgeCap);
-              ctx.moveTo(c.x, c.y);
-              ctx.lineTo(c.x + dx / d * len, c.y + dy / d * len);
-            }
-          }
-          ctx.stroke();
-        };
-        ctx.save();
-        const camLevel = cameraFrameLevel(state.genga.camFrame), camShow = camEdit || camLevel > 0;
-        if (camLevel === 2) {
-          const cvr2 = gengaViewCoverRect(W, H);
-          ctx.beginPath();
-          ctx.rect(cvr2.x, cvr2.y, cvr2.w, cvr2.h);
-          ctx.moveTo(corners[0].x, corners[0].y);
-          ctx.lineTo(corners[1].x, corners[1].y);
-          ctx.lineTo(corners[2].x, corners[2].y);
-          ctx.lineTo(corners[3].x, corners[3].y);
-          ctx.closePath();
-          ctx.fillStyle = CAMERA_DIM_FILL;
-          ctx.fill('evenodd');
-        }
-        if (camShow) {
-          ctx.strokeStyle = CAMERA_BASE_EDGE.color;
-          ctx.lineWidth = CAMERA_BASE_EDGE.width;
-          ctx.strokeRect(ox + bcam.x * scale, oy + bcam.y * scale, bcam.w * scale, bcam.h * scale);
-          ctx.strokeStyle = CAMERA_BOX_EDGE.color;
-          ctx.lineWidth = CAMERA_BOX_EDGE.w;
-          ctx.beginPath();
-          ctx.moveTo(corners[0].x, corners[0].y);
-          for (let ci = 1; ci < 4; ci += 1) ctx.lineTo(corners[ci].x, corners[ci].y);
-          ctx.closePath();
-          ctx.stroke();
-          ctx.strokeStyle = CAMERA_RED;
-          ctx.lineWidth = CAMERA_BRACKET.width;
-          camCornerMarks();
-        }
-        if (camEdit) {
-          const camPathKeys = gengaCamOverlayKeyframes(gt);
-          state.genga.camKeyCenterScreenCache = [];
-          state.genga.camKeyScreenCacheSig = gengaCameraKeyframeSignature(gt);
-          if (camPathKeys.length >= 2) {
-            const pts = camPathKeys.map(function(k) { const c = cameraRectCenter(gengaCamKfRect(k)); return SC(c.x, c.y); });
-            state.genga.camKeyCenterScreenCache = camPathKeys.map(function(k, i) { return { frame: Math.max(1, Math.round(Number(k.frame) || 1)), point: pts[i] }; });
-            ctx.save();
-            const traj = cameraTrajectorySamples(
-              camPathKeys.map(function(k) { return k.frame; }),
-              function(f) { const c = cameraRectCenter(gengaCamRectAtFromKeys(camPathKeys, wcam, f)); return SC(c.x, c.y); }
-            );
-            const linePts = traj.length ? traj : pts;
-            ctx.strokeStyle = CAMERA_PATH.color;
-            ctx.lineWidth = CAMERA_PATH.width;
-            ctx.setLineDash(CAMERA_PATH.dash.slice());
-            ctx.lineCap = CAMERA_PATH.cap;
-            ctx.beginPath();
-            linePts.forEach(function(p, i) { if (i) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y); });
-            ctx.stroke();
-            ctx.setLineDash([]);
-            const curLocalT = gengaCurrentFrame();
-            pts.forEach(function(p, i) {
-              const sel = gengaCamKeyVivid(camPathKeys[i].frame, curLocalT);
-              ctx.beginPath();
-              ctx.arc(p.x, p.y, cameraKeyMarkerSize(i, pts.length, sel) / 2, 0, Math.PI * 2);
-              ctx.fillStyle = cameraKeyMarkerFill(i, pts.length, sel);
-              ctx.strokeStyle = CAMERA_MARK.keyDotStroke.color;
-              ctx.lineWidth = sel ? CAMERA_MARK.keyDotStroke.vivid : CAMERA_MARK.keyDotStroke.rest;
-              ctx.fill();
-              ctx.stroke();
-            });
-            ctx.restore();
-          }
-        }
-        if (camEdit) {
-          const center = SC(cameraRectCenter(wcam).x, cameraRectCenter(wcam).y);
-          const rightMidP = cameraRectLocalToPaper(wcam, wcam.w / 2, 0), rightMid = SC(rightMidP.x, rightMidP.y);
-          const rhP = gengaCamRotateHandlePaper(wcam, scale), rh = SC(rhP.x, rhP.y);
-          const curLocal = gengaCurrentFrame();
-          const camKeysC = gengaCamKeyframes(gt);
-          const curIdxC = camKeysC.findIndex(function(k) { return Math.round(Number(k.frame) || 1) === curLocal; });
-          const centerColor = (camKeysC.length >= 2 && curIdxC >= 0) ? cameraKeyColor(curIdxC, camKeysC.length) : CAMERA_RED;
-          ctx.strokeStyle = CAMERA_RED;
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          ctx.moveTo(rightMid.x, rightMid.y);
-          ctx.lineTo(rh.x, rh.y);
-          ctx.stroke();
-          corners.forEach(function(pt) {
-            const M = CAMERA_MARK.corner, s = M.size;
-            ctx.fillStyle = M.fill;
-            ctx.strokeStyle = M.stroke;
-            ctx.lineWidth = M.w;
-            ctx.beginPath();
-            ctx.rect(pt.x - s / 2, pt.y - s / 2, s, s);
-            ctx.fill();
-            ctx.stroke();
-          });
-          ctx.beginPath();
-          ctx.arc(rh.x, rh.y, CAMERA_MARK.rotate.size / 2, 0, Math.PI * 2);
-          ctx.fillStyle = CAMERA_MARK.rotate.fill;
-          ctx.strokeStyle = CAMERA_MARK.rotate.stroke;
-          ctx.lineWidth = CAMERA_MARK.rotate.w;
-          ctx.fill();
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(center.x, center.y, CAMERA_MARK.centre.size / 2, 0, Math.PI * 2);
-          ctx.fillStyle = centerColor;
-          ctx.strokeStyle = CAMERA_MARK.centre.stroke;
-          ctx.lineWidth = CAMERA_MARK.centre.w;
-          ctx.fill();
-          ctx.stroke();
-          const camKeyHandles = gengaCamKeyHandleScreens(gt, SC);
-          state.genga.camKeyHandleScreenCache = camKeyHandles;
-          camKeyHandles.forEach(function(h) {
-            const isCur = gengaCamKeyVivid(h.keyframe.frame, curLocal);
-            const kh = cameraKeyHandleStyle(isCur), sz = kh.size;
-            ctx.fillStyle = cameraKeyMarkerFill(h.index, camKeyHandles.length, isCur);
-            ctx.strokeStyle = kh.stroke;
-            ctx.lineWidth = kh.width;
-            ctx.beginPath();
-            ctx.rect(h.point.x - sz / 2, h.point.y - sz / 2, sz, sz);
-            ctx.fill();
-            ctx.stroke();
-          });
-        } else { state.genga.camKeyHandleScreenCache = []; state.genga.camKeyCenterScreenCache = []; }
-        ctx.restore();
-      }
+      gengaDrawPreviewCameraOverlay(ctx, view);
       ctx.strokeStyle = 'rgba(0,0,0,0.35)';
       ctx.lineWidth = 1;
       ctx.strokeRect(ox + 0.5, oy + 0.5, Math.max(1, dw - 1), Math.max(1, dh - 1));
@@ -149451,6 +149498,81 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (!(renderPlan && renderPlan.reuseCelContent && renderPlan.previewByCaller)) gengaUpdateLayerSelectionDom();
     }
 
+    function gengaCelStripCellHtml(txt, cls) { return '<span class="pb-cell' + (cls || '') + '" style="width:' + gengaTimelinePx(1) + '">' + txt + '</span>'; }
+    function gengaCelStripDashHtml(cells) { return cells > 0 ? '<span class="pb-dash" style="width:' + gengaTimelinePx(cells) + '"></span>' : ''; }
+
+    function gengaCelMidGapHtml(l, gt, gapRuns, isCelSubLayer) {
+      let midHtml = '';
+      const midRuns = [];
+      gapRuns.forEach(function(run) {
+        for (let from = run.start; from <= run.end;) {
+          const rep = gengaRepeatAt(l, from);
+          let to = run.end;
+          if (rep) to = Math.min(to, gengaRepeatEndFrame(l, rep.startFrame, gt.totalFrames, rep.endFrame));
+          else (l.repeats || []).forEach(function(r) { if (r.startFrame > from && r.startFrame <= to) to = r.startFrame - 1; });
+          midRuns.push({ start: from, end: to, repeat: rep });
+          from = to + 1;
+        }
+      });
+      midRuns.forEach(function(run) {
+        const gs = run.start, ge = run.end, rep = run.repeat;
+        const gc = ge - gs + 1;
+        let inner, title;
+        if (rep) {
+          const cyc = gengaRepeatCycle(l, gs);
+          const firstExp = cyc ? gengaExposureAt(l, cyc.start) : null;
+          const nv = firstExp ? gengaExposureNumberText(l, firstExp) : '';
+          const glyphs = 'リピート'.split('').slice(0, Math.max(0, gc - 1));
+          inner = isCelSubLayer ? '' : (gengaCelStripCellHtml(escapeHtml(nv)) + glyphs.map(function(ch) { return gengaCelStripCellHtml(ch); }).join('') + gengaCelStripDashHtml(gc - 1 - glyphs.length));
+          title = t('project.genga.midGap.repeatTitle', gs, ge);
+        } else {
+          inner = isCelSubLayer ? '' : (gengaCelStripCellHtml('×') + gengaCelStripDashHtml(gc - 1));
+          title = t('project.genga.midGap.emptyTitle');
+        }
+        midHtml += '<div class="genga-midbehavior' + (rep ? ' pb-repeat' : '') + '" data-genga-layer="' + escapeHtml(l.id) + '"' +
+          ' style="left:' + gengaTimelinePx(gs - 1) + ';width:' + gengaTimelinePx(gc) + '" title="' + title + '">' + inner + '</div>';
+      });
+      return midHtml;
+    }
+
+    function gengaCelSerifuStripHtml(l, gt, serifuSpans) {
+      let serifuHtml = '';
+      (l.serifuSections || []).forEach(function(sec) {
+        const sp = gengaSerifuEffectiveSpan(gt, l, sec.id, serifuSpans);
+        if (!sp) return;
+        const spanCells = sp.end - sp.start + 1;
+        let inner = '';
+        if (sec.placement && sec.placement.length) {
+          for (let k = 0; k < spanCells;) {
+            const v = k < sec.placement.length ? sec.placement[k] : null;
+            if (v === null) {
+              let j = k;
+              while (j < spanCells && (j >= sec.placement.length || sec.placement[j] === null)) j++;
+              inner += gengaCelStripDashHtml(j - k);
+              k = j;
+              continue;
+            }
+            inner += gengaCelStripCellHtml(escapeHtml(v === 'x' ? '×' : String(v)), '');
+            k++;
+          }
+        } else {
+          const glyphs = [String(sec.from), '~', String(sec.to)].concat(sec.cover ? ['×', 'セ', 'リ', 'フ'] : ['セ', 'リ', 'フ']);
+          const shown = glyphs.slice(0, spanCells);
+          inner = shown.map(function(g, i) {
+            return gengaCelStripCellHtml(escapeHtml(g), (i >= 3) ? ' sf-kana' : '');
+          }).join('');
+          inner += gengaCelStripDashHtml(spanCells - shown.length);
+        }
+        const stripEnd = sp.bodyChangeFrame === null ? sp.end : sp.markEnd;
+        if (sp.bodyChangeFrame !== null) inner += gengaCelStripCellHtml('×', '') + gengaCelStripDashHtml(sp.markEnd - sp.bodyChangeFrame);
+        serifuHtml += '<div class="genga-serifu-strip" data-genga-layer="' + escapeHtml(l.id) + '" data-genga-serifu="' + escapeHtml(sec.id) + '"' +
+          ' style="left:' + gengaTimelinePx(sp.start - 1) + ';width:' + gengaTimelinePx(stripEnd - sp.start + 1) + '"' +
+          ' title="' + escapeAttr(t('project.genga.serifu.sectionPrefix', gengaSerifuLabel(sec)) + (sec.cover ? t('project.genga.serifu.coverSuffix') : '') +
+          ((sec.placement && sec.placement.length) ? t('project.genga.serifu.manualPlacementSuffix') : t('project.genga.serifu.rollSuffix')) + t('project.genga.serifu.editHint')) + '">' + inner + '</div>';
+      });
+      return serifuHtml;
+    }
+
     function gengaCelContent(l, gt, context) {
       let thumbs = null, stable = true;
       const isCelSubLayer = !!(l.cellGroupId && l.tagOff);
@@ -149463,8 +149585,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const layerAttr = escapeHtml(l.id);
       const sortedExposures = gengaSortedExposures(l);
       const serifuSpans = new Map();
-      const sheetCell = function(txt, cls) { return '<span class="pb-cell' + (cls || '') + '" style="width:' + gengaTimelinePx(1) + '">' + txt + '</span>'; };
-      const sheetDash = function(cells) { return cells > 0 ? '<span class="pb-dash" style="width:' + gengaTimelinePx(cells) + '"></span>' : ''; };
       (l.exposures || []).forEach(function(e) {
         const inSerifu = gengaExposureInSerifu(gt, l, e, serifuSpans);
         const valued = !inSerifu && gengaExposureExplicitName(l, e) !== null;
@@ -149501,7 +149621,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const pbSpan = exposureSpan;
         const firstStart = pbSpan.first;
         const lastEnd = pbSpan.last;
-        const pbRep = function() { return 'リピート'.split('').map(function(ch) { return sheetCell(ch); }).join(''); };
+        const pbRep = function() { return 'リピート'.split('').map(function(ch) { return gengaCelStripCellHtml(ch); }).join(''); };
         const bhTitle = function(v) { return (v === 'hold' ? t('project.genga.behavior.hold') : (v === 'repeat' ? t('project.genga.behavior.repeat') : t('project.genga.suffix.none'))) + t('project.genga.behavior.clickToCycle'); };
         let phHtml = '';
         const gapOwnerFrames = 32;
@@ -149521,81 +149641,17 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           '<span class="genga-strip-h genga-strip-h-head" title="' + escapeAttr(t('project.genga.strip.headHandleTitle')) + '"></span>' +
           '<span class="genga-strip-h genga-strip-h-tail" title="' + escapeAttr(t('project.genga.strip.tailHandleTitle')) + '"></span></div>' + phHtml;
         const pb = l.postBehavior || 'none';
-        const postInner = isCelSubLayer ? '' : (pb === 'hold' ? sheetDash(5)
-          : (pb === 'repeat' ? (sheetCell(escapeHtml(gengaExposureNumberText(l, pbFirst))) + pbRep()) : (sheetCell('×') + sheetDash(4))));
+        const postInner = isCelSubLayer ? '' : (pb === 'hold' ? gengaCelStripDashHtml(5)
+          : (pb === 'repeat' ? (gengaCelStripCellHtml(escapeHtml(gengaExposureNumberText(l, pbFirst))) + pbRep()) : (gengaCelStripCellHtml('×') + gengaCelStripDashHtml(4))));
         afterCards += '<button class="genga-postbehavior pb-' + pb + '" type="button" data-genga-layer="' + escapeHtml(l.id) + '" data-genga-behavior="post" style="left:' + gengaTimelinePx(lastEnd) + ';width:' + gengaTimelinePx(5) + '" title="' + escapeAttr(t('project.genga.behavior.postPrefix') + bhTitle(pb)) + '">' + postInner + '</button>';
         if (firstStart >= 2) {
           const preb = l.preBehavior || 'none';
-          const preInner = isCelSubLayer ? '' : (preb === 'repeat' ? pbRep() : (preb === 'hold' ? sheetDash(1) : sheetCell('×')));
+          const preInner = isCelSubLayer ? '' : (preb === 'repeat' ? pbRep() : (preb === 'hold' ? gengaCelStripDashHtml(1) : gengaCelStripCellHtml('×')));
           const preCells = preb === 'repeat' ? 4 : 1;
           afterCards += '<button class="genga-postbehavior pb-' + preb + '" type="button" data-genga-layer="' + escapeHtml(l.id) + '" data-genga-behavior="pre" style="left:' + gengaTimelinePx(firstStart - 1 - preCells) + ';width:' + gengaTimelinePx(preCells) + '" title="' + escapeAttr(t('project.genga.behavior.prePrefix') + bhTitle(preb)) + '">' + preInner + '</button>';
         }
       }
-      let midHtml = '';
-      const midRuns = [];
-      gapRuns.forEach(function(run) {
-        for (let from = run.start; from <= run.end;) {
-          const rep = gengaRepeatAt(l, from);
-          let to = run.end;
-          if (rep) to = Math.min(to, gengaRepeatEndFrame(l, rep.startFrame, gt.totalFrames, rep.endFrame));
-          else (l.repeats || []).forEach(function(r) { if (r.startFrame > from && r.startFrame <= to) to = r.startFrame - 1; });
-          midRuns.push({ start: from, end: to, repeat: rep });
-          from = to + 1;
-        }
-      });
-      midRuns.forEach(function(run) {
-        const gs = run.start, ge = run.end, rep = run.repeat;
-        const gc = ge - gs + 1;
-        let inner, title;
-        if (rep) {
-          const cyc = gengaRepeatCycle(l, gs);
-          const firstExp = cyc ? gengaExposureAt(l, cyc.start) : null;
-          const nv = firstExp ? gengaExposureNumberText(l, firstExp) : '';
-          const glyphs = 'リピート'.split('').slice(0, Math.max(0, gc - 1));
-          inner = isCelSubLayer ? '' : (sheetCell(escapeHtml(nv)) + glyphs.map(function(ch) { return sheetCell(ch); }).join('') + sheetDash(gc - 1 - glyphs.length));
-          title = t('project.genga.midGap.repeatTitle', gs, ge);
-        } else {
-          inner = isCelSubLayer ? '' : (sheetCell('×') + sheetDash(gc - 1));
-          title = t('project.genga.midGap.emptyTitle');
-        }
-        midHtml += '<div class="genga-midbehavior' + (rep ? ' pb-repeat' : '') + '" data-genga-layer="' + escapeHtml(l.id) + '"' +
-          ' style="left:' + gengaTimelinePx(gs - 1) + ';width:' + gengaTimelinePx(gc) + '" title="' + title + '">' + inner + '</div>';
-      });
-      let serifuHtml = '';
-      (l.serifuSections || []).forEach(function(sec) {
-        const sp = gengaSerifuEffectiveSpan(gt, l, sec.id, serifuSpans);
-        if (!sp) return;
-        const spanCells = sp.end - sp.start + 1;
-        let inner = '';
-        if (sec.placement && sec.placement.length) {
-          for (let k = 0; k < spanCells;) {
-            const v = k < sec.placement.length ? sec.placement[k] : null;
-            if (v === null) {
-              let j = k;
-              while (j < spanCells && (j >= sec.placement.length || sec.placement[j] === null)) j++;
-              inner += sheetDash(j - k);
-              k = j;
-              continue;
-            }
-            inner += sheetCell(escapeHtml(v === 'x' ? '×' : String(v)), '');
-            k++;
-          }
-        } else {
-          const glyphs = [String(sec.from), '~', String(sec.to)].concat(sec.cover ? ['×', 'セ', 'リ', 'フ'] : ['セ', 'リ', 'フ']);
-          const shown = glyphs.slice(0, spanCells);
-          inner = shown.map(function(g, i) {
-            return sheetCell(escapeHtml(g), (i >= 3) ? ' sf-kana' : '');
-          }).join('');
-          inner += sheetDash(spanCells - shown.length);
-        }
-        const stripEnd = sp.bodyChangeFrame === null ? sp.end : sp.markEnd;
-        if (sp.bodyChangeFrame !== null) inner += sheetCell('×', '') + sheetDash(sp.markEnd - sp.bodyChangeFrame);
-        serifuHtml += '<div class="genga-serifu-strip" data-genga-layer="' + escapeHtml(l.id) + '" data-genga-serifu="' + escapeHtml(sec.id) + '"' +
-          ' style="left:' + gengaTimelinePx(sp.start - 1) + ';width:' + gengaTimelinePx(stripEnd - sp.start + 1) + '"' +
-          ' title="' + escapeAttr(t('project.genga.serifu.sectionPrefix', gengaSerifuLabel(sec)) + (sec.cover ? t('project.genga.serifu.coverSuffix') : '') +
-          ((sec.placement && sec.placement.length) ? t('project.genga.serifu.manualPlacementSuffix') : t('project.genga.serifu.rollSuffix')) + t('project.genga.serifu.editHint')) + '">' + inner + '</div>';
-      });
-      afterCards += midHtml + serifuHtml;
+      afterCards += gengaCelMidGapHtml(l, gt, gapRuns, isCelSubLayer) + gengaCelSerifuStripHtml(l, gt, serifuSpans);
       return {
         cards: cards, beforeCards: beforeCards, afterCards: afterCards,
         html: beforeCards + cards.map(function(card) { return card.html; }).join('') + afterCards,
