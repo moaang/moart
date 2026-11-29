@@ -32,7 +32,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3650</title>
+  <title>MoArt ver3651</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -23158,6 +23158,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         silBrush: undefined,
         silBrushApply: undefined,
         silLassoApply: undefined,
+        silEraseApply: undefined,
         silMarksVisible: undefined,
         silDebug: undefined,
         silGap: undefined,
@@ -29108,6 +29109,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3651, items: [{ja:"直接補正を消しゴムで部分的に取り消せます。",ko:"지우개로 실루엣 직접 보정의 일부만 걷어낼 수 있습니다.",en:"Erase part of a direct silhouette correction.",zh:"使用橡皮擦局部撤除轮廓的直接修正。"}] },
       { ver: 3649, items: [{ja:"シルエットの抜きにも輪郭を表示し、補正跡の表示を切り替えられます。",ko:"실루엣 누끼에도 경계선을 표시하고, 보정 자국은 표시하거나 숨길 수 있습니다.",en:"Outline silhouette openings and show or hide correction marks.",zh:"为轮廓镂空处绘制边线，并可切换修正痕迹的显示。"}] },
       { ver: 3647, items: [{ja:"原画のカメラ速度グラフで、キーの時刻と位置を保ったまま加減速を調整できます。",ko:"원화 카메라 속도 그래프에서 키의 코마와 위치를 고정하고 가감속을 조절할 수 있습니다.",en:"Adjust animation ease in the Genga camera speed graph with fixed key times and positions.",zh:"在原画摄影机速度图表中调整加减速，保持关键帧的时间与位置。"}] },
       { ver: 3643, items: [{ja:"シルエットの領域指定を格子で表示し、同じ筆跡は一度だけ判定します。",ko:"실루엣 유도 영역을 격자로 표시하고 같은 자리의 붓 지시는 한 번만 계산합니다.",en:"Show silhouette guides as a checkerboard and count overlapping guidance once.",zh:"以棋盘格显示轮廓引导，重叠笔迹只计算一次。"}] },
@@ -133646,7 +133648,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       return { ink: ink, tones: tones };
     }
-    const GENGA_SIL_SHAPES = ['poly', 'stroke', 'rect', 'ellipse'];
+    const GENGA_SIL_SHAPES = ['poly', 'stroke', 'rect', 'ellipse', 'erase'];
     const GENGA_SIL_COORD_SPAN = 64;
     const GENGA_DOUGA_FORM_LINE = 0.5, GENGA_DOUGA_FORM_SPAN = 0.6, GENGA_DOUGA_FORM_OPAQUE = 0.9;
     const GENGA_SIL_MODES = ['add', 'cut', 'drop'];
@@ -133678,11 +133680,13 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const boxed = f.shape === 'rect' || f.shape === 'ellipse';
       if (pts.length < (f.shape === 'poly' ? 3 : boxed ? 2 : 1)) return null;
       const r = Number(f.r);
-      if (brush) return { brush: f.brush, r: Number.isFinite(r) ? Math.max(0.0001, Math.min(0.5, r)) : 0.01, pts: pts.slice(0, 4096) };
+      const radius = Number.isFinite(r) ? Math.max(0.0001, Math.min(0.5, r)) : 0.01;
+      if (brush) return { brush: f.brush, r: radius, pts: pts.slice(0, 4096) };
+      if (f.shape === 'erase') return { shape: 'erase', r: radius, pts: pts.slice(0, 4096) };
       const mode = GENGA_SIL_MODES.indexOf(f.mode) >= 0 ? f.mode : (f.add ? 'add' : 'cut');
       const out = { shape: f.shape, mode, pts: boxed ? pts.slice(0, 2) : pts.slice(0, 4096) };
       if (f.shape === 'poly' && f.guide === true && mode !== 'drop') out.guide = true;
-      if (f.shape === 'stroke') out.r = Number.isFinite(r) ? Math.max(0.0001, Math.min(0.5, r)) : 0.01;
+      if (f.shape === 'stroke') out.r = radius;
       return out;
     }
     function gengaSilGuide(f) { return f?.brush || (f?.guide === true && f.shape === 'poly' ? f.mode : null); }
@@ -133767,7 +133771,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         strokes: guides.map(function(f) {
           return { f, add: gengaSilGuide(f) === 'add', mask: gengaDougaShapeMask(f, dr, W, H, pw, ph) };
         }),
-        shapes: shapes.map(function(f) { return { add: f.mode === 'add', mask: gengaDougaShapeMask(f, dr, W, H, pw, ph) }; }),
+        shapes: shapes.map(function(f) { return { add: f.shape !== 'erase' && f.mode === 'add', erase: f.shape === 'erase', mask: gengaDougaShapeMask(f, dr, W, H, pw, ph) }; }),
         tags: list.filter(function(f) { return f && f.tag != null; }).map(function(f) {
           return { tag: f.tag, ax: Math.round((dx + f.at[0] * dw) * W / pw), ay: Math.round((dy + f.at[1] * dh) * H / ph) };
         })
@@ -133776,11 +133780,12 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     function gengaDougaApplyShapes(env, W, H, shapes, native) {
       if (!shapes.length) return;
       const edited = native && new Uint8Array(env.length);
+      const base = shapes.some(s => s.erase) ? env.slice() : null;
       shapes.forEach(function(s) {
         const v = s.add ? 1 : 0;
         for (let i = 0; i < env.length; i++) if (s.mask[i]) {
-          env[i] = v;
-          if (edited) edited[i] = 1;
+          env[i] = s.erase ? base[i] : v;
+          if (edited) edited[i] = s.erase ? 0 : 1;
         }
       });
       if (native) for (let y = 0; y < native.H; y++) {
@@ -134877,10 +134882,14 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
     function gengaDougaTraceParts(env, W, H, tags, shapes) {
       const { label, comps } = gengaDougaComponents(env, W, H), N = label.length;
-      (shapes || []).forEach(function(sh) {
-        if (!sh.add) return;
+      if (shapes?.some(s => s.erase)) {
+        const added = new Uint8Array(N);
+        gengaDougaApplyShapes(added, W, H, shapes);
+        for (let i = 0; i < N; i++) if (added[i] && label[i]) comps[label[i] - 1].added = true;
+      } else for (const sh of shapes || []) {
+        if (!sh.add) continue;
         for (let i = 0; i < N; i++) if (sh.mask[i] && label[i]) comps[label[i] - 1].added = true;
-      });
+      }
       (tags || []).forEach(function(tg) {
         const p = gengaDougaTagPixel(tg, label, W, H);
         if (p >= 0) comps[label[p] - 1].tag = tg.tag;
@@ -136944,7 +136953,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return gengaDougaPolyCanvas(parts.map(function(p) { return p.outline || p.pts; }), M.W, M.H, pw, ph,
         { overlays: holes.map(function(h) { return { pts: h.outline || h.pts }; }), maxWidth: native ? pw : undefined, tint });
     }
-    function gengaSilDrawGuides(out, guides, patterned = true) {
+    function gengaSilDrawMarks(out, guides, patterned = true) {
       const { width, height } = out, target = out.getContext('2d');
       const overlay = document.createElement('canvas');
       const tile = patterned ? document.createElement('canvas') : null;
@@ -136954,7 +136963,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       target.save();
       try {
         for (const f of guides) {
-          ctx.fillStyle = ctx.strokeStyle = GENGA_SIL_MODE_COLORS[gengaSilGuide(f) || f.mode];
+          ctx.globalCompositeOperation = f.shape === 'erase' ? 'destination-out' : 'source-over';
+          ctx.fillStyle = ctx.strokeStyle = f.shape === 'erase' ? '#000' : GENGA_SIL_MODE_COLORS[gengaSilGuide(f) || f.mode];
           ctx.beginPath();
           if (f.shape === 'poly') {
             for (const point of f.pts) ctx.lineTo(...toPixel(point));
@@ -136985,10 +136995,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (!source || source === 'pending') return source;
       const { dr } = source;
       const tool = state.genga.silTool;
-      const patterned = tool === 'erase' || gengaSilGuided(tool);
-      const showMarks = state.genga.silMarksVisible && !state.genga.playing && (patterned || tool === 'brush' || tool === 'poly' || tool === 'polygon');
+      const patterned = gengaSilGuided(tool);
+      const showMarks = state.genga.silMarksVisible && !state.genga.playing && (patterned || tool === 'brush' || tool === 'poly' || tool === 'polygon' || tool === 'erase');
       const guides = showMarks
-        ? (patterned ? gengaSilGuidesInOrder(dr.silFix || []) : (dr.silFix || []).filter(f => f && !gengaSilGuide(f) && (f.shape === 'stroke' || f.shape === 'poly')))
+        ? (patterned ? gengaSilGuidesInOrder(dr.silFix || []) : (dr.silFix || []).filter(f => f && !gengaSilGuide(f) && (f.shape === 'stroke' || f.shape === 'poly' || f.shape === 'erase')))
         : [];
       const key = 'dbg|' + (guides.length ? (patterned ? 'guides|' : 'direct|') : '') + gengaDougaDrawingKey(dr) + '|' + pw + 'x' + ph;
       const hit = budgetedMapGet(gengaDougaCache, key);
@@ -137002,7 +137012,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           out.width = Math.min(pw, 1280);
           out.height = Math.max(1, Math.round(ph * out.width / pw));
         }
-        gengaSilDrawGuides(out, guides.map(f => gengaSilToPaper(f, dr, pw, ph)), patterned);
+        gengaSilDrawMarks(out, guides.map(f => gengaSilToPaper(f, dr, pw, ph)), patterned);
       }
       if (out) {
         const cx = out.getContext('2d'), sc = out.width / pw;
@@ -137256,7 +137266,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     state.genga.silLassoApply = gengaSilStored('gengaSilLassoApply', silApplyMode, 'direct');
     state.genga.silMarksVisible = gengaSilStored('gengaSilMarksVisible', v => v === 'true' || v === 'false', 'true') === 'true';
     state.genga.silBrush = Number(gengaSilStored('gengaSilBrush', function(v) { return Number(v) >= 2 && Number(v) <= 200; }, '8'));
+    state.genga.silEraseApply = 'guided';
     function gengaSilGuided(tool) {
+      if (tool === 'erase') return state.genga.silEraseApply === 'guided';
       if (tool === 'brush') return state.genga.silBrushApply === 'guided';
       return (tool === 'poly' || tool === 'polygon') && state.genga.silLassoApply === 'guided';
     }
@@ -137328,9 +137340,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (tool === 'brush' || tool === 'erase') gauge = gengaGaugeHtml('sil-brush', 2, 200, 1, state.genga.silBrush, '', 'ggauge-flat', 'px', t('toolbar.silTools.size'));
       if (tool === 'paper') gauge = gengaGaugeHtml('sil-paper', 0, 128, 1, paper?.tol ?? GENGA_SIL_PAPER_TOLERANCE, '', 'ggauge-flat', '', t('toolbar.silTools.paperTolerance'));
       const accept = tool === 'brush' ? group(act('acceptAll', 'check', !gengaSilCurrentSuggestions(cur).length)) : '';
-      if (tool === 'erase' || tool === 'brush') options += act('clearGuides', 'clearLayer', !bar.silGuideList?.some(gengaSilGuide));
+      if ((tool === 'erase' && gengaSilGuided(tool)) || tool === 'brush') options += act('clearGuides', 'clearLayer', !bar.silGuideList?.some(gengaSilGuide));
       const settings = btn('data-sil-act', 'settings', t('project.genga.silSettings.title'), 'settings');
-      const apply = shapes ? group(['guided', 'direct'].map(function(mode) {
+      const apply = shapes || tool === 'erase' ? group(['guided', 'direct'].map(function(mode) {
         const label = t('toolbar.silTools.' + mode);
         return btn('data-sil-apply', mode, label, null, gengaSilGuided(tool) === (mode === 'guided'));
       }).join('')) : '';
@@ -137369,10 +137381,16 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const suggestionsVisible = gengaSilSuggestionsVisible();
       if (b.dataset.silApply) {
         gengaSilDraftEnd();
-        setGengaSilPref(state.genga.silTool === 'brush' ? 'gengaSilBrushApply' : 'gengaSilLassoApply', b.dataset.silApply);
+        const tool = state.genga.silTool;
+        if (tool === 'erase') state.genga.silEraseApply = b.dataset.silApply;
+        else setGengaSilPref(tool === 'brush' ? 'gengaSilBrushApply' : 'gengaSilLassoApply', b.dataset.silApply);
         if (gengaSilGuided(state.genga.silTool) && state.genga.silMode === 'drop') setGengaSilPref('gengaSilMode', 'cut');
       } else if (b.dataset.silTool) {
         gengaSilDraftEnd();
+        const tool = state.genga.silTool;
+        if (b.dataset.silTool === 'erase' && (tool === 'brush' || tool === 'poly' || tool === 'polygon')) {
+          state.genga.silEraseApply = gengaSilGuided(tool) ? 'guided' : 'direct';
+        }
         setGengaSilPref('gengaSilTool', b.dataset.silTool);
         if ((b.dataset.silTool === 'brush' || gengaSilGuided(b.dataset.silTool)) && state.genga.silMode === 'drop') setGengaSilPref('gengaSilMode', 'cut');
       } else if (b.dataset.silMode) {
@@ -137881,9 +137899,15 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (!d) return;
       const cur = gengaSilCurrentExposure();
       if (!cur || String(cur.layer.id) !== String(d.lid) || String(cur.e.id) !== String(d.eid)) return;
-      if (d.tool === 'erase') { gengaSilEraseGuides(cur, d); return; }
-      const brush = d.tool === 'brush';
       const guided = gengaSilGuided(d.tool);
+      if (d.tool === 'erase') {
+        if (guided) gengaSilEraseGuides(cur, d);
+        else if (gengaSilAppendTarget(cur)?.drawing.silFix?.some(f => f?.shape && f.shape !== 'erase' && !gengaSilGuide(f))) {
+          gengaSilAppendFixes([{ shape: 'erase', r: d.r, pts: d.paper }], false);
+        }
+        return;
+      }
+      const brush = d.tool === 'brush';
       let entry;
       if (brush && guided) entry = { brush: d.mode, r: d.r, pts: d.paper };
       else if (brush) entry = { shape: 'stroke', mode: d.mode, r: d.r, pts: d.paper };
