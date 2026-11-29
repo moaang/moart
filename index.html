@@ -32,7 +32,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3651</title>
+  <title>MoArt ver3652</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -29109,6 +29109,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3652, items: [{ja:"原本に指定されたセルのブレを、代表コマと一つの範囲表示で出力できます。",ko:"원본에 명시된 셀의 ブレ를 시트에서 대표 키와 한 번의 범위 표시로 출력할 수 있습니다.",en:"Export explicitly annotated cel jitter as representative keys and one range mark.",zh:"可将原稿明确标注的格抖动输出为代表关键帧和一个区间标记。"}] },
       { ver: 3651, items: [{ja:"直接補正を消しゴムで部分的に取り消せます。",ko:"지우개로 실루엣 직접 보정의 일부만 걷어낼 수 있습니다.",en:"Erase part of a direct silhouette correction.",zh:"使用橡皮擦局部撤除轮廓的直接修正。"}] },
       { ver: 3649, items: [{ja:"シルエットの抜きにも輪郭を表示し、補正跡の表示を切り替えられます。",ko:"실루엣 누끼에도 경계선을 표시하고, 보정 자국은 표시하거나 숨길 수 있습니다.",en:"Outline silhouette openings and show or hide correction marks.",zh:"为轮廓镂空处绘制边线，并可切换修正痕迹的显示。"}] },
       { ver: 3647, items: [{ja:"原画のカメラ速度グラフで、キーの時刻と位置を保ったまま加減速を調整できます。",ko:"원화 카메라 속도 그래프에서 키의 코마와 위치를 고정하고 가감속을 조절할 수 있습니다.",en:"Adjust animation ease in the Genga camera speed graph with fixed key times and positions.",zh:"在原画摄影机速度图表中调整加减速，保持关键帧的时间与位置。"}] },
@@ -117035,6 +117036,47 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (grid.note) text('・' + grid.note, 0, h/fit - 12, 16, '#111');
     }
 
+    function normalizeCelRepeatNotation(d) {
+      if (d?.kind !== 'celRepeat' || d.label !== 'ブレ' || typeof d.column !== 'string' || !d.column.trim()) return null;
+      const pairs = function(value) {
+        return Array.isArray(value) && value.every(function(pair) {
+          return Array.isArray(pair) && pair.length === 2 && Number.isSafeInteger(pair[0]) && pair[0] > 0 &&
+            typeof pair[1] === 'string' && /^[0-9]+[A-Za-z'′]*$/.test(pair[1]);
+        }) ? value.map(function(pair) { return pair.slice(); }) : null;
+      };
+      const keys = pairs(d.keys), omit = pairs(d.omit);
+      if (!keys?.length || !omit || !Number.isSafeInteger(d.end)) return null;
+      const frame = keys[keys.length - 1][0] + 1;
+      if (d.end < frame || keys.some(function(pair, i) { return i && pair[0] <= keys[i - 1][0]; }) ||
+          omit.some(function(pair, i) { return pair[0] < frame || pair[0] > d.end || (i && pair[0] <= omit[i - 1][0]); })) return null;
+      return { kind: 'celRepeat', column: d.column.trim(), label: d.label, keys, frame, end: d.end, omit };
+    }
+
+    function projectCelRepeatNotation(list, column, keyAt, total, reserved) {
+      const notes = (list || []).filter(function(d) { return d.kind === 'celRepeat' && d.column === column; });
+      if (!notes.length) return null;
+      const marks = new Map(), hidden = new Map();
+      const visibleKeys = new Set(notes.flatMap(function(note) { return note.keys.map(function(pair) { return pair[0]; }); }));
+      notes.forEach(function(d) {
+        const all = d.keys.concat(d.omit);
+        const omitted = new Set(d.omit.map(function(pair) { return pair[0]; }));
+        const nativeRepeat = keyAt(d.frame) === 'rep';
+        const next = keyAt(d.end + 1);
+        if (d.end > total || (d.end < total && (!next || next === 'rep')) || (nativeRepeat && omitted.size) ||
+            d.omit.some(function(pair) { return visibleKeys.has(pair[0]); }) ||
+            all.some(function(pair) { return keyAt(pair[0]) !== pair[1] || reserved?.has(pair[0]); })) return;
+        for (let frame = d.frame; frame <= d.end; frame++) {
+          if (marks.has(frame) || ((reserved?.has(frame) || keyAt(frame) != null) &&
+              !(nativeRepeat && frame === d.frame) && !omitted.has(frame))) return;
+        }
+        d.omit.forEach(function(pair) { hidden.set(pair[0], d.end); });
+        for (let frame = d.frame; frame <= d.end; frame++) {
+          marks.set(frame, { label: frame === d.frame ? d.label : '', nativeRepeat });
+        }
+      });
+      return { marks, hidden };
+    }
+
     function gengaTimesheetParseManual(raw) {
       const parseTc = function(v) {
         const p = String(v || '').split('+');
@@ -117090,6 +117132,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (memos) out.textMemos = memos;
       const layout = gengaDialogueLayoutNormalize(raw.dialogueLayout);
       if (layout) out.dialogueLayout = layout;
+      const directives = Array.isArray(raw.sheetDirectives) ? raw.sheetDirectives.map(normalizeCelRepeatNotation).filter(Boolean) : [];
+      if (directives.length) out.sheetDirectives = directives;
       return out;
     }
     function gengaSheetUserTextMemos(pages) {
@@ -117281,6 +117325,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           bookNames: bookNames,
           markerOverrides: gengaSheetMarkerOverridesJson(gt),
           dotNotes: gengaSheetDotNotesJson(gt),
+          ...(gt.sheetInfo?.sheetDirectives?.length ? { sheetDirectives: gt.sheetInfo.sheetDirectives } : {}),
           dialogueLayout: gengaDialogueLayoutJson(gt)
         },
         // EXTERNAL: Auto Sheet regenerates cam- memos from cameraManual when loading a sheet.
@@ -119019,13 +119064,28 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return out;
     }
 
-    function timesheetCelGlyphs(gt, cels, total, pageFrom, pageTo) {
-      return cels.map(function(l) {
+    function gengaProjectCelRepeatNotation(directives, column, tokens, total) {
+      if (!directives?.some(function(d) { return d.column === column; })) return null;
+      const reserved = new Set(tokens.flatMap(function(token, i) {
+        return token && token !== 'n' && token !== 'rep' && !gengaSheetTokenIsValue(token) ? [i + 1] : [];
+      }));
+      return projectCelRepeatNotation(directives, column, function(frame) {
+        const token = tokens[frame - 1];
+        return token === 'x' || token === 'rep' || gengaSheetTokenIsValue(token) ? String(token) : null;
+      }, total, reserved);
+    }
+
+    function timesheetCelGlyphs(gt, labels, total, pageFrom, pageTo, duration) {
+      const directives = gt.sheetInfo?.sheetDirectives;
+      return labels.cels.map(function(l) {
         const toks = gengaLayerSheetTokens(gt, l, total) || [];
         const g = new Array(total);
-        let active = null;
+        const repeat = gengaProjectCelRepeatNotation(directives, labels.byId[l.id], toks, duration);
+        let active = null, hideThrough = 0;
         for (let i = 0; i < total; i++) {
           const tk = toks[i];
+          if (repeat && gengaSheetTokenIsValue(tk)) hideThrough = repeat.hidden.get(i + 1) || 0;
+          if (i < hideThrough && (gengaSheetTokenIsValue(tk) || tk === 'n' || tk == null)) { g[i] = ''; continue; }
           if (tk == null) { g[i] = active != null ? 'h' : ''; continue; }
           const raw = String(tk), low = raw.toLowerCase();
           if (low === 'x') { active = null; g[i] = 'x'; }
@@ -119041,6 +119101,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           holdRun: timesheetHoldRunLengths(g).slice(pageFrom, pageTo),
           crossRun: timesheetCrossRunLengths(g).slice(pageFrom, pageTo),
           stopFrame: timesheetStopMarkFrame(g),
+          repeat,
           ringOff: gengaSheetRingOff(gt, l)
         };
       });
@@ -119235,9 +119296,14 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           if (f > total) break;
           const gl = g[f - 1 - pageFrom];
           const wavyHere = afterCross[f - 1 - pageFrom];
-          if (!gl && !wavyHere) continue;
+          const mark = derived.repeat?.marks.get(f);
+          if (!gl && !wavyHere && !mark) continue;
           const y1 = TOP + NAMEH + r * ROWH, y2 = y1 + ROWH, my = (y1 + y2) / 2;
-          if (!gl) {
+          if (mark && !mark.label && !mark.nativeRepeat) {
+            line(mx, y1 + 1.5, mx, y2 - 1.5, '#111', 1);
+            continue;
+          }
+          if (!gl && !mark?.label) {
             if (crossRun[f - 1 - pageFrom] >= SHEET_HOLD_LINE_MIN_BLANKS) wavyLine(mx, y1 + 1.5, y2 - 1.5, '#111', 1.4);
             continue;
           }
@@ -119245,7 +119311,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
             line(x1 + 4, y1 + 4, x1 + cellW - 4, y2 - 4, '#111', 1.6);
             line(x1 + cellW - 4, y1 + 4, x1 + 4, y2 - 4, '#111', 1.6);
           }
-          else if (stopFrame && f === stopFrame) { text(mx, my, '止メ', 8, '#111'); }
+          else if (stopFrame && f === stopFrame && !mark?.label) { text(mx, my, '止メ', 8, '#111'); }
+          else if (gl === 'r' || mark?.label) { text(mx, my, mark?.label || 'リピート', 8, '#111'); }
           else if (gl === 'h') {
             if (holdRun[f - 1 - pageFrom] >= SHEET_HOLD_LINE_MIN_BLANKS) line(mx, y1 + 1.5, mx, y2 - 1.5, '#111', 1);
           }
@@ -119261,7 +119328,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
               e.setAttribute('lengthAdjust', 'spacingAndGlyphs');
             }
           }
-          else if (gl === 'r') text(mx, my, 'リピート', 8, '#111');
           else if (ringOff(gl, f)) textBaseline(mx, my, gl, 12, '#111');
           else {
             node('circle', {
@@ -119453,7 +119519,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const draw = timesheetSvgDraw(svg);
       const { node, rect } = draw;
       const pageFrom = sheetPageIndex * pageFrames, pageTo = Math.min(total, pageFrom + pageFrames);
-      const glyphs = timesheetCelGlyphs(gt, cels, total, pageFrom, pageTo);
+      const glyphs = timesheetCelGlyphs(gt, labels, total, pageFrom, pageTo, dur);
       const camGt = gt;
       const camSeriesInfo = meta.cameraSeriesInfo || gengaSheetCameraSeries(camGt);
       const camSeriesOfLine = {};
@@ -120184,6 +120250,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           cameraManual: inp.cameraManual,
           textMemos: sheet.json && sheet.json.memo && sheet.json.memo.textPages,
           dialogueLayout: sheet.json && sheet.json.overrides && sheet.json.overrides.dialogueLayout,
+          sheetDirectives: sheet.json?.overrides?.sheetDirectives,
           enabled: { dialogue: true }
         });
         if (durationFrames > 0) { gt.markIn = 1; gt.markOut = durationFrames; }
