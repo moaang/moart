@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3674</title>
+  <title>MoArt ver3676</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -29119,6 +29119,8 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3676, items: [{en:"Storyboard video export decodes video footage in order instead of seeking for every frame, so exporting cuts over footage is several times faster.",ja:"コンテの動画書き出しで、映像素材をコマごとにシークせず順に読むため、素材の入ったカットの書き出しが数倍速くなりました。",ko:"콘티 영상 내보내기가 영상 소재를 프레임마다 되감지 않고 순서대로 읽어, 소재가 깔린 컷의 내보내기가 몇 배 빨라졌습니다.",zh:"分镜视频导出按顺序解码视频素材，不再逐帧跳转，带素材镜头的导出快数倍。"}] },
+      { ver: 3675, items: [{en:"Recently opened .moart files keep their stored media for a week, so reopening them is faster. Unused browser storage is cleared in one pass instead of a few rows at a time.",ja:"最近開いた.moartの素材を1週間残し、開き直しを速くします。使われなくなったブラウザー保存領域は少しずつではなく一度に片付けます。",ko:"최근에 연 .moart의 소재를 일주일 동안 남겨 다시 열기가 빨라집니다. 쓰지 않는 브라우저 저장소는 조금씩이 아니라 한 번에 정리합니다.",zh:"最近打开的.moart素材保留一周，重新打开更快。不再使用的浏览器存储一次性清理，而不是每次少量清理。"}] },
       { ver: 3674, items: [{en:"Layers with identical FX instructions share a timesheet entry even when their layer opacity or blend mode differs.",ja:"同じFX指示のレイヤーは、レイヤーの不透明度や合成モードが違ってもシート上でひとまとめにします。",ko:"FX 지시가 같은 레이어는 레이어 불투명도나 합성 모드가 달라도 시트에서 함께 표기합니다.",zh:"FX指示相同的图层即使图层不透明度或混合模式不同，也会在摄影表中合并标注。"}] },
       { ver: 3673, items: [{en:"Typing a file name in the export window keeps the prepared output, so CLIP and TVPP files are ready without preparing again. GIF encoding is faster.",ja:"出力ウィンドウでファイル名を入力しても準備済みの結果を保つため、CLIP・TVPPを作り直さずに書き出せます。GIFの書き出しも速くなりました。",ko:"출력 창에서 파일 이름을 입력해도 준비된 결과를 유지해 CLIP·TVPP를 다시 만들지 않고 내보냅니다. GIF 내보내기도 빨라졌습니다.",zh:"在输出窗口输入文件名时保留已准备的结果，CLIP·TVPP无需重新生成即可导出。GIF导出也更快。"}] },
       { ver: 3672, items: [{en:"Reopening an animation .moart also reuses the drawings and sounds the browser already stored.",ja:"原画の.moartを開き直したときも、ブラウザーに保存済みの絵と音を使い回します。",ko:"원화 .moart를 다시 열 때도 브라우저에 이미 저장된 그림과 소리를 다시 씁니다.",zh:"重新打开原画.moart时也复用浏览器已存储的画和声音。"}] },
@@ -64739,7 +64741,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       return removed;
     }
 
-    function storageDerivedCacheOverflow(keys) {
+    function storageDerivedCacheOverflow(keys, unused) {
       const limits = { gt: 512, rft: 128, audioPeaks: 512 };
       const groups = {};
       for (const key of keys) {
@@ -64747,8 +64749,34 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         if (Object.hasOwn(limits, prefix)) (groups[prefix] ||= []).push(key);
       }
       return Object.entries(groups).flatMap(function([prefix, rows]) {
-        return rows.slice(0, Math.max(0, rows.length - limits[prefix]));
+        const ordered = rows.filter(function(key) { return unused.has(key); }).concat(rows.filter(function(key) { return !unused.has(key); }));
+        return ordered.slice(0, Math.max(0, rows.length - limits[prefix]));
       });
+    }
+
+    const IMPORT_REUSE_KEY = 'importReuseRecent', IMPORT_REUSE_FILES = 3, IMPORT_REUSE_MS = 7 * 24 * 3600 * 1000, IMPORT_REUSE_MAX_USAGE = 0.8;
+    function importReuseKeysOf(project) {
+      const keys = storedAssetKeysFrom(project);
+      ((project.audio && project.audio.clips) || []).forEach(function(c) { const key = audioClipIndexedDbStorageKey(c); if (key) keys.add(key); });
+      ((project.video && project.video.clips) || []).forEach(function(c) { const key = videoClipIndexedDbStorageKey(c); if (key) keys.add(key); });
+      const drawRefs = new Set(), audioRefs = new Set();
+      gengaAddProjectRefs(project, drawRefs, audioRefs);
+      drawRefs.forEach(function(ref) { keys.add('gd:' + ref); });
+      audioRefs.forEach(function(ref) { keys.add('ga:' + ref); });
+      return Array.from(keys).filter(function(key) { return /:sha256-|^gd:gd_h|^ga:ga-h/.test(key); });
+    }
+    async function rememberImportReuse(project, fileName) {
+      const keys = importReuseKeysOf(project);
+      if (!keys.length) return;
+      const list = await getWorkspaceDbValue(IMPORT_REUSE_KEY) || [];
+      await putWorkspaceDbValue(IMPORT_REUSE_KEY, [{ fileName: fileName, at: Date.now(), keys: keys }]
+        .concat(list.filter(function(entry) { return entry.fileName !== fileName; })).slice(0, IMPORT_REUSE_FILES));
+    }
+    async function importReuseKeptKeys() {
+      const estimate = await storageEstimateSafe();
+      if (estimate && estimate.quota && estimate.usage / estimate.quota > IMPORT_REUSE_MAX_USAGE) return new Set();
+      const now = Date.now(), list = await getWorkspaceDbValue(IMPORT_REUSE_KEY) || [];
+      return new Set(list.filter(function(entry) { return now - entry.at < IMPORT_REUSE_MS; }).flatMap(function(entry) { return entry.keys; }));
     }
 
     async function storageSweepUnreferenced(canContinue) {
@@ -64767,21 +64795,22 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           const versions = await storageTrimVersionRings(live.keys, epoch, current);
           if (!current()) return { cancelled: true };
           if (versions) return { versions: versions, more: true };
-          const unused = storagePartitionRows(live).unused;
+          const kept = await importReuseKeptKeys();
+          if (!current()) return { cancelled: true };
+          const unused = storagePartitionRows(live).unused.filter(function(key) { return !kept.has(key); });
           const prev = await getWorkspaceDbValue(STORAGE_SWEEP_STREAK_KEY);
           if (!current()) return { cancelled: true };
           const next = Object.fromEntries(unused.map(function(key) {
             return [key, Math.min(STORAGE_SWEEP_STREAK_LIMIT, (Number(prev && Object.hasOwn(prev, key) && prev[key]) || 0) + 1)];
           }));
           const ripe = unused.filter(function(key) { return next[key] >= STORAGE_SWEEP_STREAK_LIMIT; });
-          const overflow = storageDerivedCacheOverflow(live.keys);
+          const overflow = storageDerivedCacheOverflow(live.keys, new Set(unused));
           const candidates = Array.from(new Set(ripe.concat(overflow)));
-          const batch = candidates.slice(0, STORAGE_SWEEP_BATCH);
-          const deleted = await storageDeleteAssetRows(batch, epoch, null, current);
+          const deleted = await storageDeleteAssetRows(candidates, epoch, null, current);
           if (!current()) return { cancelled: true };
-          if (deleted === batch.length) batch.forEach(function(key) { delete next[key]; });
+          if (deleted === candidates.length) candidates.forEach(function(key) { delete next[key]; });
           if (unused.length || prev && Object.keys(prev).length) await putWorkspaceDbValue(STORAGE_SWEEP_STREAK_KEY, next);
-          return { deleted: deleted, more: tempMore || Object.keys(next).length > 0 || candidates.length > batch.length };
+          return { deleted: deleted, more: tempMore || Object.keys(next).length > 0 || deleted < candidates.length };
         });
         return result || { deferred: storageDeleteBlockedReason, more: tempMore };
       } finally {
@@ -68984,6 +69013,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         setProjectFileSource(state.project, source);
         owner = request.owner = projectIoOwner(request);
         await rememberProjectSource(owner, source);
+        if (preferIndexedDb) await rememberImportReuse(state.project, source.fileName).catch(function(error) { console.warn('[zip-import] reuse list not updated', error); });
         forgetProjectSession(state.project.projectId);
         if (state.project.kind === 'genga') scheduleGengaSeekWarm();
         markProjectSavedBaseline();
@@ -104754,10 +104784,120 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
 
     const contePreviewFrames = new Map();
 
+    const CONTE_VIDEO_READER_MAX_BYTES = 1024 * 1024 * 1024;
+    // EXTERNAL: The tkhd box carries a 3x3 display matrix at byte 40 (version 0) or 52 (version 1) of its body; identity is 0x10000, 0, 0, 0, 0x10000, 0. https://developer.apple.com/documentation/quicktime-file-format/track_header_atom
+    function mp4TracksUnrotated(u8) {
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const boxes = function(start, end, visit) {
+        for (let p = start; p + 8 <= end;) {
+          let size = dv.getUint32(p), head = 8;
+          if (size === 1) { size = Number(dv.getBigUint64(p + 8)); head = 16; }
+          else if (size === 0) size = end - p;
+          if (size < head || p + size > end) return;
+          visit(String.fromCharCode(u8[p + 4], u8[p + 5], u8[p + 6], u8[p + 7]), p + head, p + size);
+          p += size;
+        }
+      };
+      let ok = true;
+      boxes(0, u8.byteLength, function(type, start, end) {
+        if (type !== 'moov') return;
+        boxes(start, end, function(type, start, end) {
+          if (type !== 'trak') return;
+          boxes(start, end, function(type, start, end) {
+            if (type !== 'tkhd') return;
+            const m = start + (u8[start] === 1 ? 52 : 40);
+            if (m + 24 > end || dv.getInt32(m) !== 0x10000 || dv.getInt32(m + 4) || dv.getInt32(m + 12) || dv.getInt32(m + 16) !== 0x10000) ok = false;
+          });
+        });
+      });
+      return ok;
+    }
+    async function openConteVideoFrameReader(src, signal) {
+      if (typeof VideoDecoder === 'undefined' || typeof EncodedVideoChunk === 'undefined') return null;
+      const blob = await fetch(src, { signal: signal }).then(function(response) { return response.blob(); });
+      if (blob.size > CONTE_VIDEO_READER_MAX_BYTES) return null;
+      const u8 = new Uint8Array(await blob.arrayBuffer());
+      const info = gengaParseMp4Video(u8);
+      if (!info || !info.samples.length || !mp4TracksUnrotated(u8)) return null;
+      const config = { codec: info.codec, description: info.description, codedWidth: info.width, codedHeight: info.height, optimizeForLatency: true };
+      try { if (!(await VideoDecoder.isConfigSupported(config)).supported) return null; } catch (error) { return null; }
+      const samples = info.samples, canvas = document.createElement('canvas');
+      let decoder = null, fed = 0, flushed = false, ready = [], pending = null, failure = null, wake = null, shownTs = -Infinity;
+      const keyIndexAt = function(timeUs) {
+        let key = 0;
+        samples.forEach(function(sample, i) { if (sample.key && sample.ts <= timeUs && sample.ts >= samples[key].ts) key = i; });
+        return key;
+      };
+      const restart = function(timeUs) {
+        if (decoder && decoder.state !== 'closed') decoder.close();
+        ready.forEach(function(frame) { frame.close(); });
+        if (pending) pending.close();
+        ready = [];
+        pending = null;
+        failure = null;
+        decoder = new VideoDecoder({
+          output: function(frame) { ready.push(frame); if (wake) wake(); },
+          error: function(error) { failure = error; if (wake) wake(); }
+        });
+        decoder.configure(config);
+        fed = keyIndexAt(timeUs);
+        flushed = false;
+        shownTs = -Infinity;
+      };
+      const nextFrame = async function() {
+        while (!ready.length) {
+          if (failure) throw failure;
+          if (fed < samples.length) {
+            const sample = samples[fed++];
+            decoder.decode(new EncodedVideoChunk({ type: sample.key ? 'key' : 'delta', timestamp: sample.ts, duration: sample.dur, data: u8.subarray(sample.offset, sample.offset + sample.size) }));
+            if (decoder.decodeQueueSize < 4) continue;
+          } else if (!flushed) {
+            flushed = true;
+            await decoder.flush();
+            continue;
+          } else return null;
+          await new Promise(function(resolve) { wake = resolve; setTimeout(resolve, 20); });
+          wake = null;
+        }
+        return ready.shift();
+      };
+      const show = function(frame) {
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
+        canvas.getContext('2d').drawImage(frame, 0, 0, canvas.width, canvas.height);
+        shownTs = frame.timestamp;
+        frame.close();
+      };
+      return {
+        frameAt: async function(timeSec) {
+          const timeUs = Math.round(timeSec * 1e6);
+          if (!decoder || timeUs < shownTs || keyIndexAt(timeUs) > fed) restart(timeUs);
+          for (;;) {
+            if (!pending) pending = await nextFrame();
+            if (!pending || (pending.timestamp > timeUs && shownTs > -Infinity)) break;
+            const frame = pending, frameTs = frame.timestamp;
+            pending = null;
+            show(frame);
+            if (frameTs > timeUs) break;
+          }
+          return shownTs > -Infinity ? canvas : null;
+        },
+        close: function() {
+          if (decoder && decoder.state !== 'closed') decoder.close();
+          ready.forEach(function(frame) { frame.close(); });
+          if (pending) pending.close();
+          ready = [];
+          pending = null;
+          paintReleaseCanvas(canvas);
+        }
+      };
+    }
     function createConteOutputFrames(shouldCancel) {
       const canvases = new Set();
       const images = new Map();
-      const frames = new Map(), decoders = new Map();
+      const frames = new Map(), decoders = new Map(), readers = new Map(), shown = new Map();
       const abort = new AbortController();
       let closed = false, scratch = null;
       const releaseDecoder = function(el) {
@@ -104795,6 +104935,48 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           decoders.set(identity, entry);
           return entry.element;
         },
+        frameReader: function(clip) {
+          check();
+          const src = videoClipMediaSrc(clip);
+          if (!src) return Promise.resolve(null);
+          if (readers.has(src)) {
+            const job = readers.get(src);
+            readers.delete(src);
+            readers.set(src, job);
+          } else {
+            if (readers.size >= mediaOutputLimits.conteDecoders) {
+              const oldest = readers.keys().next().value, job = readers.get(oldest);
+              readers.delete(oldest);
+              job.then(function(reader) { if (reader) reader.close(); }, function() {});
+            }
+            readers.set(src, openConteVideoFrameReader(src, abort.signal).catch(function(error) {
+              if (error && error.name === 'AbortError') throw error;
+              console.warn('[conte-video] sequential decode unavailable; seeking the video instead', error);
+              return null;
+            }));
+          }
+          return readers.get(src);
+        },
+        dropFrameReader: function(clip) {
+          const src = videoClipMediaSrc(clip), job = readers.get(src);
+          readers.set(src, Promise.resolve(null));
+          if (job) job.then(function(reader) { if (reader) reader.close(); }, function() {});
+        },
+        showFrame: function(clip, frame, source) {
+          let entry = shown.get(clip.id);
+          if (!entry) {
+            for (const [id, old] of shown) if (old.frame !== frame) { shown.delete(id); entry = old; break; }
+            entry = entry || { frame: -1, canvas: this.canvas() };
+            shown.set(clip.id, entry);
+          }
+          const canvas = mediaOutputCanvas(source.width, source.height, entry.canvas);
+          canvas.getContext('2d').drawImage(source, 0, 0);
+          entry.frame = frame;
+        },
+        shownFrame: function(clip, frame) {
+          const entry = shown.get(clip.id);
+          return entry && entry.frame === frame ? entry.canvas : null;
+        },
         canvas: function() {
           check();
           const canvas = document.createElement('canvas');
@@ -104814,6 +104996,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           abort.abort();
           decoders.forEach(function(entry) { releaseDecoder(entry.element); });
           decoders.clear();
+          readers.forEach(function(job) { job.then(function(reader) { if (reader) reader.close(); }, function() {}); });
+          readers.clear();
+          shown.clear();
           clearMediaOutputImageCache(images);
           frames.clear();
           canvases.forEach(paintReleaseCanvas);
@@ -104988,9 +105173,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const geometry = contePaperGeom(project);
       const clip = videoMediaClipShownAtFrame(project, f, slot && slot.cut ? slot.cut.id : '');
       if (!clip || clip.sourceType !== 'video') return false;
-      const source = output ? output.mediaElement(clip) : videoMediaElementFor(clip);
-      if (!source || source.readyState < 2 || source.seeking) return false;
-      const vw = source.videoWidth || 0, vh = source.videoHeight || 0;
+      const decoded = output && output.shownFrame(clip, f);
+      const source = decoded || (output ? output.mediaElement(clip) : videoMediaElementFor(clip));
+      if (!source || !decoded && (source.readyState < 2 || source.seeking)) return false;
+      const vw = decoded ? decoded.width : source.videoWidth || 0, vh = decoded ? decoded.height : source.videoHeight || 0;
       if (!vw || !vh) return false;
       ctx.save();
       const camRaw = slot && slot.cut ? normalizedCameraFrameTransform(cameraTransformForCutAtFrame(project, slot.cut.id, f)) : null;
@@ -105067,6 +105253,21 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const clip = videoMediaClipShownAtFrame(project, f, slot && slot.cut ? slot.cut.id : '');
       if (!clip || clip.sourceType !== 'video') return true;
       const output = opts.outputFrames;
+      if (output) {
+        const reader = await output.frameReader(clip);
+        output.check();
+        if (reader) {
+          try {
+            const canvas = await reader.frameAt(videoMediaClipMediaTime(clip, f, mediaFpsForProject(project)));
+            output.check();
+            if (canvas) { output.showFrame(clip, f, canvas); return true; }
+          } catch (error) {
+            if (error && error.name === 'AbortError') throw error;
+            console.warn('[conte-video] sequential decode failed; seeking the video instead', error);
+            output.dropFrameReader(clip);
+          }
+        }
+      }
       const el = output ? output.mediaElement(clip) : videoMediaElementFor(clip);
       const fail = function(reason) {
         if (!opts.strict) return false;
