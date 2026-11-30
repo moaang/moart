@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3692</title>
+  <title>MoArt ver3693</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -61337,6 +61337,14 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         return next;
       });
     }
+    function localRecoveryReplaceSource(owner, sourceHandle, entry) {
+      return localRecoveryUpdateConnections(async function(current) {
+        const keep = [];
+        for (const item of current) { if (!item.sourceHandle || !await sourceHandle.isSameEntry(item.sourceHandle)) keep.push(item); }
+        assertProjectIoOwner(owner);
+        return keep.concat([entry]);
+      });
+    }
     async function disconnectLocalProjectRecovery(owner, connection) {
       if (!projectIoOwnerCurrent(owner) || localProjectRecovery.get(owner.project) !== connection) return;
       await localRecoveryUpdateConnections(function(records) { return records.map(function(record) { return record.id === connection.id ? Object.assign({}, record, { disabled: true }) : record; }); });
@@ -61458,28 +61466,26 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       if (!sourceHandle) return null;
       const candidates = selectedRoot ? [selectedRoot] : [hint, owner.handle, await getWorkspaceDbValue(WORKSPACE_HANDLE_KEY),
         await pickerStartIn('conte-project'), await pickerStartIn('moart-local-recovery')].concat((records || []).map(function(r) { return r.root; }));
-      for (const candidate of new Set(candidates)) {
-        assertProjectIoOwner(owner);
-        if (!candidate || candidate.kind !== 'directory' || typeof candidate.resolve !== 'function') continue;
-        try {
-          if (await fsHandleCall(candidate.queryPermission({ mode: 'readwrite' })) !== 'granted') continue;
-          assertProjectIoOwner(owner);
-          const path = await fsHandleCall(candidate.resolve(sourceHandle));
-          assertProjectIoOwner(owner);
-          if (!path || !path.length) continue;
-          let parent = candidate;
-          for (const part of path.slice(0, -1)) {
-            parent = await fsHandleCall(parent.getDirectoryHandle(part, { create: false }));
-            assertProjectIoOwner(owner);
-          }
-          return parent;
-        } catch (error) {
-          assertProjectIoOwner(owner);
-          if (error.name === 'TimeoutError') { console.warn('[recovery] Remembered folder did not answer', candidate.name); return null; }
-        }
-      }
       assertProjectIoOwner(owner);
-      return null;
+      const walk = async function(candidate) {
+        if (await fsHandleCall(candidate.queryPermission({ mode: 'readwrite' })) !== 'granted') return null;
+        const path = await candidate.resolve(sourceHandle);
+        if (!path || !path.length) return null;
+        let parent = candidate;
+        for (const part of path.slice(0, -1)) parent = await parent.getDirectoryHandle(part, { create: false });
+        return parent;
+      };
+      const asks = Array.from(new Set(candidates)).filter(function(candidate) {
+        return candidate && candidate.kind === 'directory' && typeof candidate.resolve === 'function';
+      }).map(function(candidate) {
+        return fsHandleCall(walk(candidate)).catch(function(error) {
+          if (error.name === 'TimeoutError') console.warn('[recovery] Remembered folder did not answer', candidate.name);
+          return null;
+        }).then(function(parent) { return parent || Promise.reject(new Error('Not under this folder')); });
+      });
+      const parent = await Promise.any(asks).catch(function() { return null; });
+      assertProjectIoOwner(owner);
+      return parent;
     }
     async function prepareLocalProjectRecovery(owner, sourceHandle) {
       if (!sourceHandle || !localRecoveryAvailable() || typeof window.showDirectoryPicker !== 'function') return null;
@@ -61487,15 +61493,19 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       try {
         const records = await getWorkspaceDbValue(LOCAL_RECOVERY_CONNECTIONS_KEY) || [];
         assertProjectIoOwner(owner);
+        let silentRecord = false;
         for (const record of records) {
           if (!record.sourceHandle || !await sourceHandle.isSameEntry(record.sourceHandle)) continue;
           assertProjectIoOwner(owner);
           if (record.disabled) return { sourceHandle: sourceHandle, root: null, suppressOffer: true };
-          const allowed = await ensureWorkspacePermission(record.root, true);
+          const permission = await queryHandlePermission(record.root, 'readwrite');
+          assertProjectIoOwner(owner);
+          if (permission === null) { silentRecord = true; break; }
+          const allowed = permission === 'granted' || await ensureWorkspacePermission(record.root, true);
           assertProjectIoOwner(owner);
           return allowed ? null : { sourceHandle: sourceHandle, root: null, suppressOffer: true };
         }
-        const known = await localRecoverySourceParent(owner, sourceHandle, records);
+        const known = silentRecord ? null : await localRecoverySourceParent(owner, sourceHandle, records);
         assertProjectIoOwner(owner);
         if (known) return { sourceHandle: sourceHandle, root: known, suppressOffer: false };
         const selected = await window.showDirectoryPicker({ id: 'moart-local-recovery', mode: 'readwrite', startIn: sourceHandle });
@@ -61528,10 +61538,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       }
       if (preparation && preparation.sourceHandle === sourceHandle && preparation.suppressOffer && !action) return;
       if (!chooseFolder && active && sourceHandle && !active.sourceHandle) {
-        await localRecoveryUpdateConnections(function(records) {
-          assertProjectIoOwner(owner);
-          return records.concat([{ id: active.id, sourceHandle: sourceHandle, root: active.root, direct: active.direct }]);
-        });
+        await localRecoveryReplaceSource(owner, sourceHandle, { id: active.id, sourceHandle: sourceHandle, root: active.root, direct: active.direct });
         if (!projectIoOwnerCurrent(owner)) return;
         active.sourceHandle = sourceHandle;
         scheduleLocalProjectRecovery(owner.project);
@@ -61543,15 +61550,19 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       }
       if (!projectIoOwnerCurrent(owner)) return;
       if (record && record.disabled && !action) return;
+      const prepared = preparation && preparation.sourceHandle === sourceHandle ? preparation : null;
+      let reuseId = '';
+      if (record && !chooseFolder && prepared && prepared.root) { reuseId = record.id; record = null; }
       if (chooseFolder) record = null;
       if (!record && !chooseFolder) {
-        const prepared = preparation && preparation.sourceHandle === sourceHandle ? preparation : null;
         const parent = prepared && prepared.root || await localRecoverySourceParent(owner, sourceHandle, records, null, prepared && prepared.hint);
-        if (parent) record = { id: crypto.randomUUID(), root: parent, fresh: true };
+        if (parent) record = { id: reuseId || crypto.randomUUID(), root: parent, fresh: true };
       }
       if (!projectIoOwnerCurrent(owner)) return;
-      const permitted = record && await queryHandlePermission(record.root, 'readwrite') === 'granted';
+      const permission = record ? await queryHandlePermission(record.root, 'readwrite') : null;
       if (!projectIoOwnerCurrent(owner)) return;
+      if (action && record && !record.fresh && permission === null) { reuseId = record.id; record = null; }
+      const permitted = permission === 'granted';
       if (!permitted && !action) {
         if (backupSettingsCategoryIsOpen()) renderLocalRecoveryPoints();
         return;
@@ -61559,7 +61570,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       try {
         let root = record ? record.root : await window.showDirectoryPicker(Object.assign({ id: 'moart-local-recovery', mode: 'readwrite' }, sourceHandle ? { startIn: sourceHandle } : {}));
         if (!permitted && !await ensureWorkspacePermission(root, true) || !projectIoOwnerCurrent(owner)) return;
-        let id = record ? record.id : crypto.randomUUID(), handle = record && record.direct ? root : null;
+        let id = record ? record.id : reuseId || crypto.randomUUID(), handle = record && record.direct ? root : null;
         if (!record) {
           try {
             const selectedHead = JSON.parse(await (await (await root.getFileHandle('head.json')).getFile()).text());
@@ -61610,14 +61621,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
             return current.map(function(item) { return item.id === record.id ? Object.assign({}, item, { disabled: false }) : item; });
           });
         }
-        if ((!record || record.fresh) && sourceHandle) {
-          await localRecoveryUpdateConnections(async function(current) {
-            const keep = [];
-            for (const item of current) { if (!item.sourceHandle || !await sourceHandle.isSameEntry(item.sourceHandle)) keep.push(item); }
-            assertProjectIoOwner(owner);
-            return keep.concat([{ id: id, sourceHandle: sourceHandle, root: root, direct: handle === root }]);
-          });
-        }
+        if ((!record || record.fresh) && sourceHandle) await localRecoveryReplaceSource(owner, sourceHandle, { id: id, sourceHandle: sourceHandle, root: root, direct: handle === root });
         assertProjectIoOwner(owner);
         if (!record) await rememberPickerHandle('moart-local-recovery', root);
         assertProjectIoOwner(owner);
