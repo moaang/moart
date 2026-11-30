@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3677</title>
+  <title>MoArt ver3679</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -29119,6 +29119,8 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3679, items: [{en:"Saving to a working folder checks folder access and finds the drawings folder once per save instead of once per drawing.",ja:"作業フォルダーへの保存で、フォルダーの権限確認と絵フォルダーの検索を絵ごとではなく保存ごとに一度だけ行います。",ko:"작업 폴더에 저장할 때 폴더 권한 확인과 그림 폴더 찾기를 그림마다가 아니라 저장마다 한 번만 합니다.",zh:"保存到工作文件夹时，文件夹权限检查和图层文件夹查找每次保存只做一次，而不是每张图做一次。"}] },
+      { ver: 3678, items: [{en:"Saving to the recovery folder is much faster for large projects: shared footage and sounds are stored once, and the pending list is written once per save.",ja:"大きなプロジェクトの復旧フォルダーへの保存が大幅に速くなりました。共有する映像・音は一度だけ保存し、保存待ちの一覧も保存ごとに一度だけ書きます。",ko:"큰 프로젝트를 복구 폴더에 저장하는 속도가 크게 빨라졌습니다. 함께 쓰는 영상·소리는 한 번만 저장하고, 대기 목록도 저장마다 한 번만 씁니다.",zh:"大型项目保存到恢复文件夹的速度大幅提升：共用的视频和声音只保存一次，待处理列表每次保存只写一次。"}] },
       { ver: 3676, items: [{en:"Storyboard video export decodes video footage in order instead of seeking for every frame, so exporting cuts over footage is several times faster.",ja:"コンテの動画書き出しで、映像素材をコマごとにシークせず順に読むため、素材の入ったカットの書き出しが数倍速くなりました。",ko:"콘티 영상 내보내기가 영상 소재를 프레임마다 되감지 않고 순서대로 읽어, 소재가 깔린 컷의 내보내기가 몇 배 빨라졌습니다.",zh:"分镜视频导出按顺序解码视频素材，不再逐帧跳转，带素材镜头的导出快数倍。"}] },
       { ver: 3675, items: [{en:"Recently opened .moart files keep their stored media for a week, so reopening them is faster. Unused browser storage is cleared in one pass instead of a few rows at a time.",ja:"最近開いた.moartの素材を1週間残し、開き直しを速くします。使われなくなったブラウザー保存領域は少しずつではなく一度に片付けます。",ko:"최근에 연 .moart의 소재를 일주일 동안 남겨 다시 열기가 빨라집니다. 쓰지 않는 브라우저 저장소는 조금씩이 아니라 한 번에 정리합니다.",zh:"最近打开的.moart素材保留一周，重新打开更快。不再使用的浏览器存储一次性清理，而不是每次少量清理。"}] },
       { ver: 3674, items: [{en:"Layers with identical FX instructions share a timesheet entry even when their layer opacity or blend mode differs.",ja:"同じFX指示のレイヤーは、レイヤーの不透明度や合成モードが違ってもシート上でひとまとめにします。",ko:"FX 지시가 같은 레이어는 레이어 불투명도나 합성 모드가 달라도 시트에서 함께 표기합니다.",zh:"FX指示相同的图层即使图层不透明度或混合模式不同，也会在摄影表中合并标注。"}] },
@@ -60981,20 +60983,25 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         return head;
       } catch (error) { if (error.name === 'NotFoundError') return null; throw error; }
     }
-    async function localRecoveryWrite(connection, name, blob, owner, expectedDigest, explicitHeadRepair) {
+    async function localRecoveryRegisterPending(connection, entries) {
+      connection.pending = connection.pending || new Map();
+      for (const entry of entries) {
+        let created = false;
+        try { await localRecoveryRead(connection, entry.fileName); } catch (error) { if (error.name !== 'NotFoundError') throw error; created = true; }
+        connection.pending.set(entry.fileName, { fileName: entry.fileName, digest: entry.digest, size: entry.blob.size, created: created });
+      }
+      await putWorkspaceDbValue('local-recovery-pending-' + connection.id, Array.from(connection.pending.values()));
+    }
+    async function localRecoveryWrite(connection, name, blob, owner, expectedDigest, explicitHeadRepair, registered) {
       const head = name === 'head.json';
       const repairingHead = explicitHeadRepair && head;
       localRecoveryAssert(owner, connection, repairingHead);
       if (await connection.handle.queryPermission({ mode: 'readwrite' }) !== 'granted') throw new Error('Recovery folder permission is required');
       localRecoveryAssert(owner, connection, repairingHead);
       let digest = expectedDigest;
-      if (!head) {
+      if (!head && !registered) {
         digest ||= await localRecoveryHash(blob);
-        let created = false;
-        try { await localRecoveryRead(connection, name); } catch (error) { if (error.name !== 'NotFoundError') throw error; created = true; }
-        connection.pending = connection.pending || new Map();
-        connection.pending.set(name, { fileName: name, digest: digest, size: blob.size, created: created });
-        await putWorkspaceDbValue('local-recovery-pending-' + connection.id, Array.from(connection.pending.values()));
+        await localRecoveryRegisterPending(connection, [{ fileName: name, blob: blob, digest: digest }]);
       }
       const parts = name.split('/'), leaf = parts.pop();
       const dir = parts.length ? await getWorkspaceDirectory(parts.join('/'), true, connection.handle) : connection.handle;
@@ -61013,9 +61020,14 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         }
       });
     }
+    function localRecoverySourceItem(source, items) {
+      for (const item of items.values()) if (item.source === source) return item;
+      return null;
+    }
     async function localRecoveryAsset(connection, owner, key, source, read, output) {
       localRecoveryAssert(owner, connection);
       let item = output.get(key) || connection.assets.get(key);
+      if (!item || item.source !== source) item = localRecoverySourceItem(source, output) || localRecoverySourceItem(source, connection.assets) || item;
       if (!item || item.source !== source) {
         const blob = await read();
         localRecoveryAssert(owner, connection);
@@ -61030,16 +61042,16 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           if (file.size === blob.size && await localRecoveryHash(file) === digest) valid = file;
         }
         catch (error) { if (error.name !== 'NotFoundError') throw error; }
-        const verified = valid || await localRecoveryWrite(connection, fileName, blob, owner, digest);
         item = {
           source: source,
           fileName: fileName,
           digest: digest,
           size: blob.size,
-          lastModified: verified.lastModified,
+          lastModified: valid ? valid.lastModified : null,
           mime: blob.type || 'application/octet-stream'
         };
-      } else {
+        if (!valid) item.unwritten = blob;
+      } else if (!item.unwritten) {
         const file = await localRecoveryRead(connection, item.fileName);
         if (file.size !== item.size || (file.lastModified !== item.lastModified && await localRecoveryHash(file) !== item.digest)) throw new Error('Recovery asset changed: ' + item.fileName);
         if (file.lastModified !== item.lastModified) item = Object.assign({}, item, { lastModified: file.lastModified });
@@ -61048,6 +61060,23 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       output.set(key, item);
       const parts = item.fileName.split('/'), leaf = parts.pop();
       return { kind: 'workspace', dir: parts.join('/'), fileName: leaf, mime: item.mime };
+    }
+    async function localRecoveryWriteAssets(connection, owner, assets) {
+      const byName = new Map();
+      assets.forEach(function(item) { if (item.unwritten && !byName.has(item.fileName)) byName.set(item.fileName, item); });
+      if (!byName.size) return;
+      localRecoveryAssert(owner, connection);
+      await localRecoveryRegisterPending(connection, Array.from(byName.values(), function(item) { return { fileName: item.fileName, blob: item.unwritten, digest: item.digest }; }));
+      const written = new Map();
+      for (const item of byName.values()) {
+        const file = await localRecoveryWrite(connection, item.fileName, item.unwritten, owner, item.digest, false, true);
+        written.set(item.fileName, file.lastModified);
+      }
+      assets.forEach(function(item) {
+        if (!item.unwritten) return;
+        item.lastModified = written.get(item.fileName);
+        delete item.unwritten;
+      });
     }
     async function localRecoverySnapshot(owner, connection) {
       await drawingFlushPending();
@@ -61117,7 +61146,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
             if (c.audioFileName || audioClipHasIndexedDbStorage(c)) throw new Error('Recovery audio unavailable: ' + c.id);
             continue;
           }
-          c.audioStorage = await localRecoveryAsset(connection, owner, 'audio:' + c.id, url, function() { return blobFromMediaUrl(url); }, assets);
+          c.audioStorage = await localRecoveryAsset(connection, owner, 'audio:' + c.id, audioClipIndexedDbStorageKey(c) || url, function() { return blobFromMediaUrl(url); }, assets);
           c.audioFileName = c.audioStorage.fileName;
           c.audioDataUrl = '';
         }
@@ -61142,6 +61171,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
             function() { return refsReadBlob(item, owner.handle); }, assets);
           delete item.dataUrl;
         }
+        await localRecoveryWriteAssets(connection, owner, assets);
         localRecoveryAssert(owner, connection);
         return { project: copy, assets: assets, baseline: baseline };
       } finally {
@@ -65987,7 +66017,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const directoryKey = String(relativeDir || '');
       let phase = 'permission';
       try {
-        if (!await ensureWorkspacePermission(root, false)) throw new Error('Working folder read permission was not granted.');
+        if (!(directories && directories.size) && !await ensureWorkspacePermission(root, false)) throw new Error('Working folder read permission was not granted.');
         phase = 'directory';
         let dir = directories && directories.get(directoryKey);
         if (!dir) {
@@ -66350,7 +66380,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     async function prepareWorkspaceLayerDrawings(owner, changes) {
       assertProjectIoOwner(owner);
-      const drawings = owner.project.layerDrawings || {}, files = new Map();
+      const drawings = owner.project.layerDrawings || {}, read = createWorkspaceMediaReader(owner);
       for (const ref of Object.keys(drawings)) {
         const original = drawings[ref], drawing = normalizeLayerDrawingData(Object.assign({}, original));
         const src = drawing.bitmapDataUrl, storage = drawing.bitmapStorage;
@@ -66363,15 +66393,10 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           || typeof source.handle.isSameEntry === 'function' && await source.handle.isSameEntry(owner.handle));
         assertProjectIoOwner(owner);
         if (!inline && !storedKey && folderFile && (!owned || sameFolder && source.dir === (storage.dir || owner.settings.layerDir) && source.fileName === folderFile)) {
-          const dir = storage.dir || owner.settings.layerDir, key = JSON.stringify([dir, folderFile]);
-          if (!files.has(key)) {
-            let file = null;
-            try { file = await readBlobFromWorkspace(dir, folderFile, owner.handle); }
-            catch (error) { if (error.name !== 'NotFoundError') throw error; }
-            files.set(key, file);
-          }
+          let file = null;
+          try { file = await read(storage.dir || owner.settings.layerDir, folderFile); }
+          catch (error) { if (error.name !== 'NotFoundError') throw error; }
           assertProjectIoOwner(owner);
-          const file = files.get(key);
           if (file && file.size) continue;
           if (!owned) throw new Error('Layer drawing source unavailable: ' + ref + ' (' + folderFile + ')');
         }
