@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3671</title>
+  <title>MoArt ver3672</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -29119,6 +29119,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3672, items: [{en:"Reopening an animation .moart also reuses the drawings and sounds the browser already stored.",ja:"原画の.moartを開き直したときも、ブラウザーに保存済みの絵と音を使い回します。",ko:"원화 .moart를 다시 열 때도 브라우저에 이미 저장된 그림과 소리를 다시 씁니다.",zh:"重新打开原画.moart时也复用浏览器已存储的画和声音。"}] },
       { ver: 3671, items: [{en:"Reopening a .moart reuses the media the browser already stored instead of storing another copy.",ja:"同じ.moartを開き直すと、ブラウザーに保存済みの素材を使い回し、複製を増やしません。",ko:"같은 .moart를 다시 열면 브라우저에 이미 저장된 소재를 다시 쓰고 사본을 늘리지 않습니다.",zh:"重新打开同一.moart时复用浏览器已存储的素材，不再增加副本。"}] },
       { ver: 3670, items: [{en:"Shooting memos show camera framing, layer scale and rotation below their keys.",ja:"撮影メモのキーの下にカメラのFr・レイヤー倍率・回転角を表示します。",ko:"촬영메모의 각 키 아래에 카메라 Fr, 레이어 배율, 회전 각도를 표시합니다.",zh:"摄影备注在各关键点下方显示取景框尺寸、图层缩放和旋转角度。"}] },
       { ver: 3669, items: [{en:"The save button shows the linked .moart file name. Right-click or long-press it to save under another name.",ja:"保存ボタンの横に保存先の.moartファイル名を表示します。右クリック・長押しで別名で保存できます。",ko:"저장 버튼 옆에 저장되는 .moart 파일 이름을 표시합니다. 우클릭·길게 누르면 다른 이름으로 저장합니다.",zh:"保存按钮旁显示保存到的.moart文件名。右键或长按可另存为。"}] },
@@ -66058,6 +66059,12 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         });
       });
     }
+    async function workspaceDbAssetRowUsable(key) {
+      let value;
+      try { value = await getWorkspaceDbValue(key); } catch (error) { return false; }
+      return key.indexOf('ga:') === 0 ? audioRecordValid(key, value)
+        : value instanceof Blob ? value.size > 0 : typeof value === 'string' && value.length > 0;
+    }
     async function persistContentAssetRecord(key, value, write) {
       storageLeaseChange(storedAssetSaveLeases, [key], 1);
       try {
@@ -68206,7 +68213,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
     async function gengaPrepareWorkspaceImport(project, handle, owner) {
       const gt = project && project.gengaTimeline;
       if (!gt || !gengaCollectExternalAssets(project).length) return null;
-      await gengaRemapCollidingZipRefs(gt, owner);
+      await gengaImportDrawingRefs(gt, null, owner);
       assertProjectIoOwner(owner);
       const prepared = { handle: handle, drawings: new Map(), audio: new Map(), audioById: new Map(), audioBlobs: new Map(), blobs: new Map() };
       const files = new Map(), sources = new Map(), conflicts = new Set();
@@ -68852,10 +68859,22 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         }, owner);
     }
 
-    async function gengaRemapCollidingZipRefs(gt, owner) {
-      const refs = new Set(), remap = new Map();
-      gengaForEachProjectDrawingAsset(gt, function(d) { if (d && d.ref && d.storage) refs.add(String(d.ref)); });
-      const list = Array.from(refs);
+    async function gengaImportDrawingRefs(gt, lookup, owner) {
+      const files = new Map(), remap = new Map(), hashSeen = new Map();
+      gengaForEachProjectDrawingAsset(gt, function(d) {
+        if (d && d.ref && d.storage && !files.has(String(d.ref))) files.set(String(d.ref), String(d.storage.fileName || ''));
+      });
+      const list = [];
+      for (const [ref, fileName] of files) {
+        const entry = lookup && fileName ? lookup.byBase.get(fileName.toLowerCase()) : null;
+        if (!entry) { list.push(ref); continue; }
+        const hash = (await localRecoveryHash(entry.blob)).slice(0, 32);
+        if (owner) assertProjectIoOwner(owner);
+        const seen = (hashSeen.get(hash) || 0) + 1;
+        hashSeen.set(hash, seen);
+        const next = 'gd_h' + hash + (seen > 1 ? '_' + seen : '');
+        if (next !== ref) remap.set(ref, next);
+      }
       for (let offset = 0; offset < list.length; offset += 128) {
         if (owner) assertProjectIoOwner(owner);
         const chunk = list.slice(offset, offset + 128), ramTaken = new Set(), keys = [];
@@ -68879,7 +68898,6 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           if (d && d.ref && remap.has(String(d.ref))) replace(Object.assign({}, d, { ref: remap.get(String(d.ref)) }));
         }, put);
       });
-      console.info('[zip-import] ' + remap.size + ' drawing ref(s) already in use were given new refs');
       return remap;
     }
     async function probeZipProjectJson(entries, owner) {
@@ -68892,8 +68910,8 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       return !!(value && typeof value === 'object' && !Array.isArray(value)
         && (Array.isArray(value.cuts) || (value.gengaTimeline && typeof value.gengaTimeline === 'object')));
     }
-    async function captureGengaZipAssetsBeforeProjectRestore(project, owner) {
-      await gengaRemapCollidingZipRefs(project.gengaTimeline, owner);
+    async function captureGengaZipAssetsBeforeProjectRestore(project, lookup, owner) {
+      await gengaImportDrawingRefs(project.gengaTimeline, lookup, owner);
       assertProjectIoOwner(owner);
       return gengaCollectExternalAssets(project).map(function(item) {
         return { ref: item.ref, storage: item.storage, isDraw: item.isDraw };
@@ -68926,7 +68944,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         assertProjectReplacement(owner, replacement);
         stopTimelinePlayback(false);
         const animationAssetsBeforeRestore = project && project.kind === 'genga' && project.gengaTimeline
-          ? await captureGengaZipAssetsBeforeProjectRestore(project, owner)
+          ? await captureGengaZipAssetsBeforeProjectRestore(project, lookup, owner)
           : [];
         assertProjectReplacement(owner, replacement);
         if (request.validateReplacement) await request.validateReplacement();
@@ -69095,14 +69113,19 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
               gengaDrawStorePut(item.ref, value);
             }
             else {
-              storedRef = gengaPutAudioData(blob, preferIndexedDb ? assetBatch.write : undefined);
+              storedRef = 'ga-h' + (await localRecoveryHash(blob)).slice(0, 32);
+              assertProjectIoOwner(owner);
+              gengaPublishAudioSource(storedRef, blob);
               gengaProjectAudioClips(state.project).forEach(function(c) { if (c.ref === item.ref) c.ref = storedRef; });
             }
             const importedItem = { entry: entry, mime: mime, repeats: 0, settled: !preferIndexedDb };
             imported.set(item.ref, importedItem);
             if (preferIndexedDb) {
-              const done = isDraw ? gengaMarkPersisted(item.ref, gengaPersistJobRegister(item.ref, assetBatch.write('gd:' + item.ref, blob)), owner)
-                : persistAudioRecord('ga:' + storedRef, blob, assetBatch.write);
+              const stored = await workspaceDbAssetRowUsable(isDraw ? 'gd:' + item.ref : 'ga:' + storedRef);
+              assertProjectIoOwner(owner);
+              const done = isDraw ? gengaMarkPersisted(item.ref, stored ? Promise.resolve(true)
+                : gengaPersistJobRegister(item.ref, assetBatch.write('gd:' + item.ref, blob)), owner)
+                : stored ? Promise.resolve(true) : persistAudioRecord('ga:' + storedRef, blob, assetBatch.write);
               pendingAssets.push(done.then(async function(ok) {
                 while (projectIoOwnerCurrent(owner) && ok !== true) {
                   console.error('[zip-import] genga asset store failed:', fileName);
