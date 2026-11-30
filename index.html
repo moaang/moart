@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3680</title>
+  <title>MoArt ver3681</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -29119,6 +29119,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3681, items: [{en:"Dropping or opening a .moart starts loading right away instead of first waiting on remembered recovery folders that may not respond.",ja:"`.moart`をドロップ・オープンしたとき、応答しないことがある記憶済みの復旧フォルダーを待たずにすぐ読み込みを始めます。",ko:".moart를 드롭하거나 열 때, 응답하지 않을 수 있는 기억된 복구 폴더를 기다리지 않고 바로 불러오기를 시작합니다.",zh:"拖放或打开.moart时，不再等待可能无响应的已记住恢复文件夹，立即开始加载。"}] },
       { ver: 3680, items: [{en:"A designated shooting frame can be exported even when the original paper frame is unknown.",ja:"用紙の元フレームが不明でも、指定された撮影フレームを指示画像に書き出せます。",ko:"용지 기준 틀을 알 수 없어도 지정한 촬영 틀을 지시 그림으로 출력합니다.",zh:"即使原纸幅画框未知，也可导出指定的摄影画框。"}] },
       { ver: 3679, items: [{en:"Saving to a working folder checks folder access and finds the drawings folder once per save instead of once per drawing.",ja:"作業フォルダーへの保存で、フォルダーの権限確認と絵フォルダーの検索を絵ごとではなく保存ごとに一度だけ行います。",ko:"작업 폴더에 저장할 때 폴더 권한 확인과 그림 폴더 찾기를 그림마다가 아니라 저장마다 한 번만 합니다.",zh:"保存到工作文件夹时，文件夹权限检查和图层文件夹查找每次保存只做一次，而不是每张图做一次。"}] },
       { ver: 3678, items: [{en:"Saving to the recovery folder is much faster for large projects: shared footage and sounds are stored once, and the pending list is written once per save.",ja:"大きなプロジェクトの復旧フォルダーへの保存が大幅に速くなりました。共有する映像・音は一度だけ保存し、保存待ちの一覧も保存ごとに一度だけ書きます。",ko:"큰 프로젝트를 복구 폴더에 저장하는 속도가 크게 빨라졌습니다. 함께 쓰는 영상·소리는 한 번만 저장하고, 대기 목록도 저장마다 한 번만 씁니다.",zh:"大型项目保存到恢复文件夹的速度大幅提升：共用的视频和声音只保存一次，待处理列表每次保存只写一次。"}] },
@@ -61537,10 +61538,10 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       return openBackupSettingsCategory();
     }
     // EXTERNAL: A FileSystemFileHandle does not grant access to its parent directory. A directory handle can resolve a descendant relative to itself. https://fs.spec.whatwg.org/#dom-filesystemdirectoryhandle-resolve
-    async function localRecoverySourceParent(owner, sourceHandle, records, selectedRoot) {
+    async function localRecoverySourceParent(owner, sourceHandle, records, selectedRoot, hint) {
       if (!sourceHandle) return null;
-      const candidates = selectedRoot ? [selectedRoot] : [owner.handle].concat((records || []).map(function(r) { return r.root; }),
-        await getWorkspaceDbValue(WORKSPACE_HANDLE_KEY), await pickerStartIn('conte-project'), await pickerStartIn('moart-local-recovery'));
+      const candidates = selectedRoot ? [selectedRoot] : [hint, owner.handle, await getWorkspaceDbValue(WORKSPACE_HANDLE_KEY),
+        await pickerStartIn('conte-project'), await pickerStartIn('moart-local-recovery')].concat((records || []).map(function(r) { return r.root; }));
       for (const candidate of new Set(candidates)) {
         assertProjectIoOwner(owner);
         if (!candidate || candidate.kind !== 'directory' || typeof candidate.resolve !== 'function') continue;
@@ -61628,11 +61629,12 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       if (record && record.disabled && !action) return;
       if (chooseFolder) record = null;
       if (!record && !chooseFolder) {
-        const parent = preparation && preparation.sourceHandle === sourceHandle && preparation.root || await localRecoverySourceParent(owner, sourceHandle, records);
+        const prepared = preparation && preparation.sourceHandle === sourceHandle ? preparation : null;
+        const parent = prepared && prepared.root || await localRecoverySourceParent(owner, sourceHandle, records, null, prepared && prepared.hint);
         if (parent) record = { id: crypto.randomUUID(), root: parent, fresh: true };
       }
       if (!projectIoOwnerCurrent(owner)) return;
-      const permitted = record && await record.root.queryPermission({ mode: 'readwrite' }) === 'granted';
+      const permitted = record && await queryHandlePermission(record.root, 'readwrite') === 'granted';
       if (!projectIoOwnerCurrent(owner)) return;
       if (!permitted && !action) {
         if (backupSettingsCategoryIsOpen()) renderLocalRecoveryPoints();
@@ -61769,7 +61771,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       try {
         assertProjectIoOwner(owner);
         const allowed = options.automatic
-          ? typeof handle.queryPermission === 'function' && await handle.queryPermission({ mode: 'readwrite' }) === 'granted'
+          ? await queryHandlePermission(handle, 'readwrite') === 'granted'
           : await ensureWorkspacePermission(handle, true);
         assertProjectIoOwner(owner);
         if (!allowed) {
@@ -61921,16 +61923,16 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         timer = setTimeout(function() { reject(new DOMException('File handle did not answer', 'TimeoutError')); }, FS_HANDLE_TIMEOUT_MS);
       })]).finally(function() { clearTimeout(timer); });
     }
+    async function queryHandlePermission(handle, mode) {
+      if (!handle || typeof handle.queryPermission !== 'function') return null;
+      try { return await fsHandleCall(handle.queryPermission({ mode: mode })); }
+      catch (error) { if (error.name !== 'TimeoutError') throw error; console.warn('[file-access] Permission query did not answer', handle.name); return null; }
+    }
     async function ensureWorkspacePermission(handle, write) {
-      if (!handle || typeof handle.queryPermission !== 'function') return false;
-      const options = { mode: write ? 'readwrite' : 'read' };
-      let permission;
-      try { permission = await fsHandleCall(handle.queryPermission(options)); }
-      catch (error) { if (error.name !== 'TimeoutError') throw error; console.warn('[file-access] Permission query did not answer', handle.name); return false; }
+      const mode = write ? 'readwrite' : 'read', permission = await queryHandlePermission(handle, mode);
       if (permission === 'granted') return true;
-      if (typeof handle.requestPermission !== 'function') return false;
-      permission = await handle.requestPermission(options);
-      return permission === 'granted';
+      if (!permission || typeof handle.requestPermission !== 'function') return false;
+      return await handle.requestPermission({ mode: mode }) === 'granted';
     }
 
     const STORAGE_ADMISSION_LOCK = 'moart-storage-admission';
@@ -63328,7 +63330,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         if (source.fileHandle) {
           try {
             const allowed = automatic
-              ? typeof source.fileHandle.queryPermission === 'function' && await source.fileHandle.queryPermission({ mode: 'read' }) === 'granted'
+              ? await queryHandlePermission(source.fileHandle, 'read') === 'granted'
               : await ensureWorkspacePermission(source.fileHandle, false);
             assertProjectIoOwner(request.owner);
             if (!allowed) return offerProjectSourceReconnect(slot, request, automatic);
@@ -69455,9 +69457,11 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       if (!handle || handle.kind !== 'file') handle = null;
       let root = null;
       if (handle) {
-        try { root = await localRecoverySourceParent(owner, handle, await getWorkspaceDbValue(LOCAL_RECOVERY_CONNECTIONS_KEY) || []); }
-        catch (error) { assertProjectIoOwner(owner); console.warn('[project-load] Remembered folder unavailable', error); }
-        assertProjectIoOwner(owner);
+        if (json) {
+          try { root = await localRecoverySourceParent(owner, handle, await getWorkspaceDbValue(LOCAL_RECOVERY_CONNECTIONS_KEY) || []); }
+          catch (error) { assertProjectIoOwner(owner); console.warn('[project-load] Remembered folder unavailable', error); }
+          assertProjectIoOwner(owner);
+        }
         request.fileHandle = handle;
         rememberPickerHandle('conte-project', root || handle);
         if (json && !root && typeof window.showDirectoryPicker === 'function') root = await askProjectJsonFolder(owner, handle);
@@ -69471,7 +69475,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           expectedSource: request.expectedSource
         });
       }
-      request.recoveryPreparation = { sourceHandle: handle, root: root, suppressOffer: !handle };
+      request.recoveryPreparation = { sourceHandle: handle, root: null, hint: owner.handle || null, suppressOffer: !handle };
       return loadJsonFile(file, request);
     }
     async function chooseJsonFileForLoad(existingRequest) {
@@ -154470,8 +154474,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const key = 'moart-workspace-resume:' + slot.id;
         if (sessionStorage.getItem(key)) return;
         const handle = slot.source.handle;
-        if (!handle || typeof handle.queryPermission !== 'function'
-            || await handle.queryPermission({ mode: 'readwrite' }) !== 'granted') return;
+        if (await queryHandlePermission(handle, 'readwrite') !== 'granted') return;
         assertProjectIoOwner(request.owner);
         sessionStorage.setItem(key, 'pending');
         await reconnectProjectSource(slot, request, true);
