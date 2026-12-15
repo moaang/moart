@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3921</title>
+  <title>MoArt ver3922</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -28559,6 +28559,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3922, items: [{ja: "領域指定は原画の線に沿って＋と−の間を分けます。自動シルエットの境界を越えて修正でき、用紙の角にかかる部分も選べます。", ko: "영역 유도가 원화 선을 따라 ＋와 − 사이를 나눕니다. 자동 실루엣 경계를 넘어 보정하고 종이 모서리에 걸친 면도 선택할 수 있습니다.", en: "Guided fill follows the drawing to separate + and − marks. Edits can cross the automatic silhouette boundary and reach paper corners.", zh: "区域引导会沿原画线条划分＋和−之间的区域。可跨越自动剪影边界进行修正，也能选择延伸到纸角的区域。"}] },
       { ver: 3921, items: [{ja: "領域指定で線の両側を足したときの隙間と、両側を引いたときに残る細い帯を修正しました。", ko: "영역 유도에서 선 양쪽을 더하면 가운데가 비고, 양쪽을 빼면 가는 띠가 남던 문제를 고쳤습니다.", en: "Guided fill now closes thin gaps when adding both sides of a line and clears leftover strips when subtracting both sides.", zh: "修复区域引导在线条两侧添加时留下缝隙、在两侧减去时残留细条的问题。"}] },
       { ver: 3920, items: [{ja: "領域指定で＋と−を併用するとき、不要な再計算を省きました。", ko: "영역 유도에서 ＋와 −를 함께 쓸 때 불필요한 재계산을 줄였습니다.", en: "Guided fill skips redundant calculations when you use both + and −.", zh: "区域引导同时使用＋和−时减少了重复计算。"}] },
       { ver: 3919, items: [{ja: "領域指定で印刷枠の外も用紙の端まで線をたどります。大きな隙間では＋と−の両方を置くと線を回り込む距離も使って領域を分けます。", ko: "영역 유도가 인쇄 틀 밖의 선도 종이 끝까지 따라갑니다. 큰 틈 양쪽에 ＋와 −를 그리면 선을 돌아가는 거리도 반영해 면을 나눕니다.", en: "Guided fill follows lines beyond the printed frame to the paper edge. Mark both sides of a wide gap with + and − to split the region using distances around the lines.", zh: "区域引导会沿印刷框外的线条填充至纸边。在大缺口两侧标记＋和−，即可根据绕过线条的距离划分区域。"}] },
@@ -135398,95 +135399,124 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         (dr.silFix || []).filter(function(f) { return f && Array.isArray(f.paper); })
       ]);
     }
-    const GENGA_DOUGA_BRUSH_CLEARANCE_MAX = 3 * 512;
-    function gengaDougaPrepareBrush(env, ink, W, H) {
-      const wall = gengaDougaBrushBarriers(ink, W, H, true);
-      const blocked = ink.map(function(v, i) { return v || wall[i]; });
-      const dt = gengaDougaChamfer(blocked, W, H);
-      const { label: parent, count } = gengaDougaRegions(env, W, H, { walls: blocked });
-      const border = new Uint8Array(count + 1), edgeLength = new Uint32Array(count + 1), outside = [];
-      function side(start, step, length, bit) {
-        let open = true;
-        for (let k = 0; k < length; k++) {
-          const r = parent[start + k * step];
-          if (r > 0) { border[r] |= bit; edgeLength[r]++; }
-          if (r !== parent[start]) open = false;
+    function gengaDougaGuideDefaults(parent, seed, W, H, base, queue, corners, outside) {
+      const N = seed.length;
+      const active = new Set(corners.map(i => parent[i]).filter(r => outside.has(r)));
+      if (!active.size) return;
+      const depth = Math.max(18, Math.min(W, H) * 0.06);
+      const clearance = gengaDougaChamfer(seed.map((_, i) => +(parent[i] < 0)), W, H);
+      const distance = gengaDougaChamfer(seed, W, H);
+      const core = seed.map((_, i) => +(active.has(parent[i]) && clearance[i] >= depth));
+      const seen = new Uint8Array(N), preserve = new Set();
+      for (let i = 0; i < N; i++) {
+        if (active.has(parent[i]) && base[i] && distance[i] < depth && seed[i] !== 1) preserve.add(parent[i]);
+        if (!core[i] || seen[i]) continue;
+        const n = gengaDougaFlood(core, W, H, seen, queue, i, 1);
+        let open = false;
+        for (let k = 0; k < n; k++) {
+          const j = queue[k];
+          if (j < W || j >= N - W || j % W === 0 || j % W === W - 1) { open = true; break; }
         }
-        outside.push(start);
-        if (open) for (let k = 1; k < length - 1; k++) outside.push(start + k * step);
+        if (open) continue;
+        for (let k = 0; k < n; k++) {
+          const j = queue[k];
+          if (base[j] && distance[j] >= depth) {
+            preserve.add(parent[j]);
+            seed[j] = 2;
+          }
+        }
       }
-      side(0, 1, W, GENGA_EDGE_TOP);
-      side(W - 1, W, H, GENGA_EDGE_RIGHT);
-      side(W * H - 1, -1, W, GENGA_EDGE_BOTTOM);
-      side((H - 1) * W, -W, H, GENGA_EDGE_LEFT);
-      for (const corner of [0, W - 1, W * H - 1, (H - 1) * W]) {
-        const r = parent[corner];
-        if (r <= 0 || edgeLength[r] >= Math.min(W, H)) continue;
-        if ([GENGA_EDGE_TOP_RIGHT, GENGA_EDGE_BOTTOM_RIGHT, GENGA_EDGE_BOTTOM_LEFT, GENGA_EDGE_TOP_LEFT].includes(border[r])) border[r] = 1;
+      for (let i = 0; i < N; i++) {
+        if (core[i] && !base[i] && distance[i] >= depth && preserve.has(parent[i])) seed[i] = 1;
       }
-      for (let r = 1; r <= count; r++) if (border[r]) border[r] = (border[r] & (border[r] - 1)) ? 2 : 1;
-      const background = Int32Array.from(outside.filter(i => !env[i] && border[parent[i]] === 2));
-      const clearance = Uint16Array.from(dt, function(d) { return Math.min(d, GENGA_DOUGA_BRUSH_CLEARANCE_MAX); });
-      const byteLength = parent.byteLength + border.byteLength + background.byteLength + clearance.byteLength;
-      return { parent, border, background, clearance, byteLength };
     }
-    function gengaDougaSplitBrushVotes(lab, seed, signs, prep, W, H) {
-      const { parent, clearance } = prep, N = parent.length;
-      for (const i of prep.background) if (!seed[i]) seed[i] = 1;
-      const top = GENGA_DOUGA_BRUSH_CLEARANCE_MAX + 1;
-      const queue = [], priority = new Uint16Array(N);
-      const push = function(i, level, label) {
-        priority[i] = level;
-        lab[i] = label;
-        (queue[level] || (queue[level] = [])).push(i);
-      };
-      const queueCells = new Int32Array(N);
-      const distances = function(sign) {
-        const distance = new Int32Array(N).fill(-1);
+    function gengaDougaGuideField(parent, seed, W, H, base) {
+      const N = W * H, queue = new Int32Array(N);
+      const outside = new Set();
+      for (let i = 0; i < N; i++) if (seed[i] === 1) outside.add(parent[i]);
+      const corners = [0, W - 1, N - W, N - 1];
+      gengaDougaGuideDefaults(parent, seed, W, H, base, queue, corners, outside);
+      const distance = function(sign) {
+        const dist = new Int32Array(N).fill(-1);
         let end = 0;
-        for (let i = 0; i < N; i++) if (seed[i] === sign && signs[parent[i]] === 3) {
-          distance[i] = 0;
-          queueCells[end++] = i;
+        for (let i = 0; i < N; i++) if (seed[i] === sign) {
+          dist[i] = 0;
+          queue[end++] = i;
+        }
+        if (sign === 1) {
+          const side = function(start, step, length) {
+            const r = parent[start];
+            if (!outside.has(r)) return;
+            for (let k = 0; k < length; k++) if (parent[start + step * k] !== r || seed[start + step * k] === 2) return;
+            for (let k = 0; k < length; k++) {
+              const i = start + step * k;
+              if (!seed[i] && dist[i] < 0) { dist[i] = 0; queue[end++] = i; }
+            }
+          };
+          side(0, 1, W);
+          side(N - W, 1, W);
+          side(0, W, H);
+          side(W - 1, W, H);
         }
         for (let at = 0; at < end; at++) {
-          const i = queueCells[at], x = i % W;
-          const visit = function(j) {
-            if (distance[j] !== -1 || parent[j] !== parent[i]) return;
-            distance[j] = distance[i] + 1;
-            queueCells[end++] = j;
-          };
-          if (x) visit(i - 1);
-          if (x + 1 < W) visit(i + 1);
-          if (i >= W) visit(i - W);
-          if (i + W < N) visit(i + W);
+          const i = queue[at];
+          for (let d = 0; d < 4; d++) {
+            const j = gengaSilNeighbor(i, d, W, N);
+            if (j < 0 || parent[j] < 0 || dist[j] >= 0) continue;
+            dist[j] = dist[i] + 1;
+            queue[end++] = j;
+          }
         }
-        return distance;
+        return dist;
       };
-      const toCut = distances(1), toAdd = distances(2);
-      for (let i = 0; i < N; i++) {
-        if (toCut[i] < 0 || toAdd[i] < 0) continue;
-        if (toCut[i] * 2 < toAdd[i]) push(i, top, 3);
-        else if (toAdd[i] * 2 < toCut[i]) push(i, top, 4);
+      const add = distance(2), cut = distance(1);
+      let background = -1;
+      if (corners.some(i => add[i] >= 0 && cut[i] < 0)) {
+        const direct = gengaDougaChamfer(seed.map(v => +(v === 2)), W, H);
+        const far = corners.reduce((a, b) => direct[a] >= direct[b] ? a : b);
+        if (direct[far] && cut[far] < 0) background = parent[far];
       }
-      for (let level = top; level > 0; level--) {
-        const bucket = queue[level];
-        if (!bucket) continue;
-        for (let at = 0; at < bucket.length; at++) {
-          const i = bucket[at];
-          if (priority[i] !== level) continue;
-          const x = i % W, y = (i / W) | 0, r = parent[i];
-          const width = Math.min(level, clearance[i], 3 * Math.min(x + 1, W - x, y + 1, H - y));
-          const spread = function(j) {
-            if (parent[j] !== r) return;
-            const next = Math.min(width, clearance[j]);
-            if (next > priority[j]) push(j, next, lab[i]);
-          };
-          if (x > 0) spread(i - 1);
-          if (x < W - 1) spread(i + 1);
-          if (i >= W) spread(i - W);
-          if (i < W * (H - 1)) spread(i + W);
+      const labels = seed.slice(), ids = new Int32Array(N).fill(-1);
+      let count = 0;
+      for (let i = 0; i < N; i++) {
+        if (labels[i] || parent[i] < 0) continue;
+        const a = add[i], b = cut[i];
+        if (b < 0) {
+          if (a >= 0 && parent[i] !== background) labels[i] = 2;
+        } else if (a < 0 || b * 2 < a) labels[i] = 1;
+        else if (a * 2 < b) labels[i] = 2;
+        else ids[i] = count++;
+      }
+      if (count > 32768) {
+        const boundary = new Uint8Array(N);
+        const side = i => labels[i] || (add[i] < cut[i] ? 2 : 1);
+        for (let i = 0; i < N; i++) if (ids[i] >= 0) {
+          for (let d = 0; d < 4; d++) {
+            const j = gengaSilNeighbor(i, d, W, N);
+            if (j >= 0 && parent[j] >= 0 && side(i) !== side(j)) boundary[i] = 1;
+          }
+        }
+        const band = gengaDougaChamfer(boundary, W, H);
+        count = 0;
+        for (let i = 0; i < N; i++) if (ids[i] >= 0) {
+          if (band[i] <= 24) ids[i] = count++;
+          else { labels[i] = side(i); ids[i] = -1; }
         }
       }
+      if (!count) return labels;
+      const neighbors = new Int32Array(count * 4).fill(-3);
+      for (let i = 0; i < N; i++) {
+        const n = ids[i];
+        if (n < 0) continue;
+        for (let d = 0; d < 4; d++) {
+          const j = gengaSilNeighbor(i, d, W, N);
+          if (j < 0 || parent[j] < 0) continue;
+          neighbors[n * 4 + d] = ids[j] >= 0 ? ids[j] : -labels[j];
+        }
+      }
+      const partition = gengaDougaBrushCut(neighbors, null, count);
+      for (let i = 0; i < N; i++) if (ids[i] >= 0) labels[i] = partition[ids[i]] >= 0 ? 1 : 2;
+      return labels;
     }
     const GENGA_SIL_GUIDE_EDGE = 1/3;
     function gengaDougaGuideVotes(stroke, parent, W, H) {
@@ -135496,7 +135526,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         if (parent[i] < 0) crosses = true;
         else contacts.set(parent[i], 0);
       }
-      if (!crosses || contacts.size < 2) return stroke;
+      if (!crosses || contacts.size < 2) return;
       const depth = gengaDougaChamfer(mark.map(v => 1 - v), W, H);
       let peak = 0;
       for (let i = mark.indexOf(1); i >= 0; i = mark.indexOf(1, i + 1)) {
@@ -135508,19 +135538,16 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const edge = peak * GENGA_SIL_GUIDE_EDGE;
       const skipped = new Set();
       for (const [r, d] of contacts) if (d <= edge) skipped.add(r);
-      if (!skipped.size) return stroke;
+      if (!skipped.size) return;
       for (let i = mark.indexOf(1); i >= 0; i = mark.indexOf(1, i + 1)) {
         if (skipped.has(parent[i])) mark[i] = 0;
       }
-      return { ...stroke, skipped };
     }
-    function gengaDougaBrushLabels(env, W, H, list, prep) {
-      const N = W * H, { parent, border } = prep;
-      const signs = new Uint8Array(border.length);
-      const hasCut = list.some(s => !s.add), mixed = hasCut && list.some(s => s.add);
-      const lab = new Uint8Array(N), seed = hasCut ? new Uint8Array(N) : null;
+    function gengaDougaGuideSeeds(list, parent, count, W, H) {
+      const N = W * H, seed = new Uint8Array(N);
+      const mixed = list.some(s => !s.add) && list.some(s => s.add);
       const lastSign = mixed ? new Uint8Array(N) : null;
-      const brushSigns = mixed && list.some(s => s.f?.guide) ? new Uint8Array(border.length) : null;
+      const brushSigns = mixed && list.some(s => s.f?.guide) ? new Uint8Array(count + 1) : null;
       if (lastSign) for (let k = list.length - 1; k >= 0; k--) {
         const stroke = list[k], mark = stroke.add ? 2 : 1;
         for (let i = stroke.mask.indexOf(1); i >= 0; i = stroke.mask.indexOf(1, i + 1)) {
@@ -135529,7 +135556,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           if (brushSigns && stroke.f?.brush && parent[i] >= 0) brushSigns[parent[i]] |= mark;
         }
       }
-      const reach = Math.max(2, Math.round(Math.max(W, H) * 0.004));
+      const reach = GENGA_DOUGA_LINE_MAX;
       const across = function(i, dx, dy) {
         let x = i % W, y = (i / W) | 0;
         for (let d = 1; d <= reach; d++) {
@@ -135545,9 +135572,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const sign = s.add ? 2 : 1;
         const mark = function(i) {
           if (brushSigns && s.f?.guide && (brushSigns[parent[i]] & (3 - sign))) return;
-          if (seed) seed[i] = sign;
-          if (!mixed) signs[parent[i]] = sign;
-          lab[i] = sign + 2;
+          seed[i] = sign;
         };
         const onLine = [];
         let reachedRegion = false;
@@ -135573,90 +135598,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         });
         cells.forEach(mark);
       });
-      if (mixed) for (let i = 0; i < N; i++) if (seed[i]) signs[parent[i]] |= seed[i];
-      const cuts = new Map();
-      for (let i = 0; i < N; i++) {
-        const r = parent[i], sign = signs[r];
-        if (!sign || sign === 3 || !env[i] && border[r] === 2) continue;
-        lab[i] = sign + 2;
-        if (sign === 1 && env[i]) {
-          const cells = cuts.get(r);
-          if (cells) cells.push(i); else cuts.set(r, [i]);
-        }
-      }
-      if (cuts.size) gengaDougaBrushLocalCut(lab, W, H, seed, prep, cuts);
-      if (signs.includes(3)) gengaDougaSplitBrushVotes(lab, seed, signs, prep, W, H);
-      return lab;
-    }
-    function gengaDougaBrushLocalCut(lab, W, H, seeds, prep, basins) {
-      const N = W * H, { parent, clearance } = prep;
-      const thickness = gengaDougaChamfer(seeds.map(v => +(v !== 1)), W, H);
-      const seen = new Int32Array(N), dist = new Int32Array(N), queue = new Int32Array(N), kept = new Uint8Array(N);
-      let stamp = 0, root = -1, reach = 0;
-      const inside = function(j) { return j >= 0 && j < N && parent[j] === root; };
-      const spread = function(starts, open, limit, options = {}) {
-        stamp++;
-        let end = 0, far = false, depth = 0, wide = false;
-        for (const i of starts) { seen[i] = stamp; dist[i] = 0; queue[end++] = i; }
-        for (let q = 0; q < end; q++) {
-          const i = queue[q], x = i % W, d = dist[i];
-          if (d > reach) { far = true; if (options.probe) break; }
-          if (options.wideAt && clearance[i] >= options.wideAt) { wide = true; break; }
-          if (d > depth) depth = d;
-          if (d >= limit) continue;
-          for (let k = 0; k < (options.diagonal ? 8 : 4); k++) {
-            const dx = k === 0 || k === 4 || k === 6 ? -1 : k === 1 || k === 5 || k === 7 ? 1 : 0, dy = k === 2 || k === 4 || k === 5 ? -1 : k === 3 || k === 6 || k === 7 ? 1 : 0;
-            if (x + dx < 0 || x + dx >= W) continue;
-            const j = i + dx + dy * W;
-            if (dx && dy && (!inside(i + dx) || !inside(i + dy * W))) continue;
-            if (seen[j] === stamp || !inside(j) || d >= (options.free || 0) && !open(j)) continue;
-            seen[j] = stamp;
-            dist[j] = d + 1;
-            queue[end++] = j;
-          }
-        }
-        return { cells: Array.from(queue.subarray(0, end)), far, depth, wide };
-      };
-      const any = function() { return true; };
-      let keptCount = 0;
-      const keepAll = function(cells) { for (const i of cells) if (!kept[i]) { kept[i] = 1; keptCount++; } };
-      basins.forEach(function(cells, r) {
-        root = r;
-        reach = Infinity;
-        const groups = [], grouped = new Set();
-        for (const i of cells) {
-          if (!seeds[i] || grouped.has(i)) continue;
-          const group = spread([i], function(j) { return seeds[j] === 1; }, Infinity).cells;
-          group.forEach(function(j) { grouped.add(j); });
-          groups.push(group);
-        }
-        if (!groups.length) return;
-        let widest = 0;
-        for (const i of cells) if (clearance[i] > widest) widest = clearance[i];
-        keptCount = 0;
-        for (const group of groups) {
-          if (keptCount === cells.length) break;
-          reach = Math.max(24, Math.ceil(group.reduce(function(m, i) { return Math.max(m, thickness[i]); }, 0) / 3) * 8);
-          const starts = spread(group, any, 4).cells;
-          const whole = spread(starts, any, Infinity, { probe: true });
-          if (!whole.far || widest * 2 <= reach * 3) { keepAll(whole.far ? spread(starts, any, Infinity).cells : whole.cells); continue; }
-          const opening = function(c) {
-            const open = function(i) { return clearance[i] >= c * 3; };
-            return spread(starts, open, Infinity, { probe: true });
-          };
-          let lo = 1, hi = 16;
-          if (opening(hi).far) { keepAll(spread(starts, any, Infinity).cells); continue; }
-          while (lo < hi) {
-            const mid = (lo + hi) >> 1;
-            if (opening(mid).far) lo = mid + 1; else hi = mid;
-          }
-          const core = opening(lo);
-          if (core.depth > 1) { keepAll(spread(core.cells, any, lo + 1, { diagonal: true }).cells); continue; }
-          const wider = spread(starts, function(i) { return clearance[i] >= (lo - 1) * 3; }, Infinity, { free: lo, wideAt: (lo + 1) * 3 });
-          keepAll(spread(wider.wide ? starts : wider.cells, any, lo + 1, { diagonal: true }).cells);
-        }
-        for (const i of cells) if (!kept[i]) lab[i] = 0;
-      });
+      return seed;
     }
     function gengaDougaNativeInk(img, dr, W, H, pw, ph, paperRaster, guided) {
       const cv = paperRaster ? img : gengaDougaAlphaCanvas(img, dr, W, H, pw, ph);
@@ -135666,7 +135608,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return gengaDougaSheetInk(pixels, dr, W, H, pw, ph, true, guided);
     }
 
-    function gengaDougaBrushCut(neighbors, mark, fixed, count, weights) {
+    function gengaDougaBrushCut(neighbors, fixed, count, weights) {
       const source = count, sink = count + 1, size = count + 2;
       const head = new Int32Array(size).fill(-1), to = [], next = [], capacity = [];
       const link = function(a, b, cap, reverse) {
@@ -135677,12 +135619,12 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         head[b] = to.length - 1;
       };
       for (let i = 0; i < count; i++) {
-        let cut = mark[i] === 1 ? 48 : 0, keep = mark[i] === 2 ? 48 : 0;
+        let cut = 0, keep = 0;
         for (let d = 0; d < 4; d++) {
           const j = neighbors[i * 4 + d];
           if (j > i) link(i, j, weights ? weights[i * 4 + d] : 24, weights ? weights[i * 4 + d] : 24);
-          else if (j === -1) cut += fixed[i * 4 + d];
-          else if (j === -2) keep += fixed[i * 4 + d];
+          else if (j === -1) cut += fixed ? fixed[i * 4 + d] : 24;
+          else if (j === -2) keep += fixed ? fixed[i * 4 + d] : 24;
         }
         if (cut) link(source, i, cut, 0);
         if (keep) link(i, sink, keep, 0);
@@ -135734,11 +135676,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
     }
 
-    function gengaDougaNativeBrush(job) {
-      let step = job.next();
-      while (!step.done) step = job.next(gengaDougaBrushCut(...step.value));
-      return step.value;
-    }
     let gengaSilCutWorker = null;
     const GENGA_SIL_CUT_WORKER_STALL_MS = 2000;
     function gengaSilCutWorkerClose(cutWorker) {
@@ -135760,7 +135697,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (!gengaSilCutWorker) {
         const cutWorker = gengaSilCutWorker = { owner: gengaTimelineViewOwner(), worker: null, url: null, jobs: new Map(), next: 0, ready: false, broken: false };
         try {
-          const code = 'const cut = ' + gengaDougaBrushCut.toString() +
+          const code = [gengaDougaChamfer, gengaDougaFlood, gengaDougaGuideDefaults, gengaSilNeighbor, gengaDougaBrushCut].map(f => f.toString()).join('\n') +
+            '\nconst cut = ' + gengaDougaGuideField.toString() +
             '; self.postMessage([0, null]); self.onmessage = function(e) { const [id, args] = e.data; const result = cut(...args);' +
             'self.postMessage([id, result], [result.buffer]); };';
           cutWorker.url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
@@ -135784,160 +135722,38 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
     async function gengaDougaBrushWorker(job, current) {
       const cutWorker = gengaSilCutWorkerForView();
-      let step = job.next();
-      while (!step.done) {
-        if (!current()) throw new Error('Silhouette brush preview superseded');
-        let result;
-        if (cutWorker?.worker && cutWorker.ready) {
-          const id = ++cutWorker.next;
-          let stall;
-          result = await new Promise(function(resolve) {
-            cutWorker.jobs.set(id, resolve);
-            stall = setTimeout(function() {
-              gengaSilCutWorkerClose(cutWorker);
-            }, GENGA_SIL_CUT_WORKER_STALL_MS);
-            cutWorker.worker.postMessage([id, step.value]);
-          });
-          clearTimeout(stall);
-          cutWorker.jobs.delete(id);
-        }
-        if (!current()) throw new Error('Silhouette brush preview superseded');
-        step = job.next(result || gengaDougaBrushCut(...step.value));
+      if (!current()) throw new Error('Silhouette brush preview superseded');
+      let result;
+      if (cutWorker?.worker && cutWorker.ready) {
+        const id = ++cutWorker.next;
+        let stall;
+        result = await new Promise(function(resolve) {
+          cutWorker.jobs.set(id, resolve);
+          stall = setTimeout(function() {
+            gengaSilCutWorkerClose(cutWorker);
+          }, GENGA_SIL_CUT_WORKER_STALL_MS);
+          cutWorker.worker.postMessage([id, job]);
+        });
+        clearTimeout(stall);
+        cutWorker.jobs.delete(id);
       }
-      return step.value;
+      if (!current()) throw new Error('Silhouette brush preview superseded');
+      return result || gengaDougaGuideField(...job);
     }
     const GENGA_DOUGA_LINE_MAX = 18, GENGA_DOUGA_EDGE_REACH = 8, GENGA_DOUGA_EDGE_SEEP = 3, GENGA_DOUGA_PAINT_RATIO = 2.5, GENGA_DOUGA_OUTLINE_KEEP = 0.8, GENGA_DOUGA_OUTLINE_TRIES = 8;
-    function gengaDougaBrushSeams(changed, ink, mask, xMap, yMap, nw, x0, y0, rw, rh) {
-      const side = function(i) {
-        return changed[i] || mask[yMap[y0 + Math.floor(i / rw)] + xMap[x0 + i % rw]] + 1;
-      };
-      const scan = function(start, length, step, pixel, stride) {
-        let paper = -1;
-        for (let k = 0; k < length; k++, pixel += stride) {
-          if (ink[pixel]) continue;
-          const previous = paper;
-          paper = k;
-          const width = k - previous - 1;
-          if (previous < 0 || !width || width > GENGA_DOUGA_LINE_MAX) continue;
-          const before = start + previous * step, after = start + k * step;
-          if (!changed[before] && !changed[after]) continue;
-          const sign = side(before);
-          if (sign !== side(after)) continue;
-          if (sign === 1 && (!changed[before] || !changed[after])) continue;
-          for (let i = before + step; i < after; i += step) changed[i] = sign;
-        }
-      };
-      for (let y = 0; y < rh; y++) scan(y * rw, rw, 1, (y0 + y) * nw + x0, 1);
-      for (let x = 0; x < rw; x++) scan(x, rh, rw, y0 * nw + x0 + x, nw);
-    }
-    function gengaDougaBrushLineCenter(changed, ink, mask, xMap, yMap, nw, nh, x0, y0, rw, rh) {
-      const directions = [0, 4, 2, 6, 1, 3, 5, 7].map(function(d) {
-        const angle = d * Math.PI / 8;
-        return Array.from({ length: 16 }, function(_, j) {
-          const x = Math.round(Math.cos(angle) * (j + 1)), y = Math.round(Math.sin(angle) * (j + 1));
-          return [x, y, Math.hypot(x, y)];
-        });
-      });
-      const seen = new Uint8Array(changed.length), frontier = [];
-      const at = function(x, y) {
-        return x >= x0 && x < x0 + rw && y >= y0 && y < y0 + rh ? (y - y0) * rw + x - x0 : -1;
-      };
-      const neighbors = function(i, visit) {
-        const x = i % rw, y = (i / rw) | 0;
-        if (x) visit(i - 1);
-        if (x + 1 < rw) visit(i + 1);
-        if (y) visit(i - rw);
-        if (y + 1 < rh) visit(i + rw);
-      };
-      const offer = function(i) {
-        if (seen[i] || changed[i]) return;
-        const x = x0 + i % rw, y = y0 + ((i / rw) | 0), j = yMap[y] + xMap[x];
-        if (!ink[y * nw + x] || !mask[j]) return;
-        seen[i] = 1;
-        frontier.push(i);
-      };
-      for (let i = 0; i < changed.length; i++) {
-        if (changed[i] === 1) neighbors(i, offer);
-      }
-      const exit = function(x, y, ray, sign) {
-        let distance = 0, side = 0;
-        for (const [dx, dy, d] of ray) {
-          const u = x + sign * dx, v = y + sign * dy;
-          if (u < 0 || v < 0 || u >= nw || v >= nh) break;
-          if (ink[v * nw + u]) { if (distance) break; continue; }
-          const edit = changed[at(u, v)];
-          const filled = mask[yMap[v] + xMap[u]];
-          const owner = edit === 1 || (side < 0 && !edit && !filled) ? -1 : edit === 2 || filled ? 1 : 0;
-          if (!owner || side && side !== owner) break;
-          if (!distance) { distance = d; side = owner; }
-          if (d - distance >= 2) return distance * side;
-        }
-        return 0;
-      };
-      for (let k = 0; k < frontier.length; k++) {
-        const i = frontier[k], x = x0 + i % rw, y = y0 + ((i / rw) | 0);
-        let width = Infinity, margin = -Infinity, sameSide = Infinity, distance = Infinity;
-        let shortWidth = Infinity, shortMargin = -Infinity, shortDistance = Infinity;
-        for (const ray of directions) {
-          const a = exit(x, y, ray, -1), b = exit(x, y, ray, 1);
-          if (a * b > 0) sameSide = Math.min(sameSide, Math.abs(a + b));
-          const removed = -Math.min(a, b);
-          if (removed <= 0) continue;
-          const retained = Math.max(a, b);
-          const span = retained + removed;
-          if (retained > 0 && span < shortWidth) {
-            shortWidth = span;
-            shortMargin = retained - removed;
-            shortDistance = removed;
-          }
-          if (removed >= distance) continue;
-          distance = removed;
-          width = retained > 0 ? removed + retained : Infinity;
-          margin = retained - removed;
-        }
-        if (width > GENGA_DOUGA_LINE_MAX && shortWidth <= 12) {
-          width = shortWidth;
-          margin = shortMargin;
-          distance = shortDistance;
-        }
-        if (width > GENGA_DOUGA_LINE_MAX || sameSide <= width + 1) seen[i] = 2;
-        else if (margin >= 0.5) {
-          const limit = distance + 0.5;
-          let clear = true;
-          for (let v = Math.max(0, Math.ceil(y - limit)); clear && v <= Math.min(nh - 1, y + limit); v++) {
-            const dx = Math.sqrt(limit * limit - (v - y) ** 2);
-            for (let u = Math.max(0, Math.ceil(x - dx)); u <= Math.min(nw - 1, x + dx); u++) {
-              if (!ink[v * nw + u] && changed[at(u, v)] !== 1) { clear = false; break; }
-            }
-          }
-          if (clear) { changed[i] = 1; neighbors(i, offer); }
-        }
-      }
-      let fallback = 0;
-      for (const i of frontier) {
-        if (seen[i] !== 2) continue;
-        fallback++;
-        const segment = [i];
-        seen[i] = 0;
-        for (let k = 0; k < segment.length; k++) neighbors(segment[k], function(j) {
-          if (seen[j] === 2) { seen[j] = 0; segment.push(j); }
-        });
-      }
-      return fallback;
-    }
     function gengaDougaCellArea(x, y, W, H, nw, nh) {
       return (Math.ceil((x + 1) * nw / W) - Math.ceil(x * nw / W)) * (Math.ceil((y + 1) * nh / H) - Math.ceil(y * nh / H));
     }
-    const GENGA_BRUSH_CELL_INSIDE = 1, GENGA_BRUSH_CELL_OUTSIDE = 2, GENGA_BRUSH_CELL_MARKED = 3, GENGA_BRUSH_CELL_OPPOSED = 4;
-    const GENGA_BRUSH_PAPER_CROSS_COST = 48;
-    function gengaDougaBrushPrepared(mask, ink, W, H, source) {
-      let prepared = gengaDougaBrushCache.get(source.brushKey);
+    function gengaDougaBrushPrepared(img, dr, pw, ph, auto) {
+      const { ink, W, H, framed } = auto;
+      const brushKey = JSON.stringify([gengaDougaPixelKey(dr), pw, ph]);
+      let prepared = gengaDougaBrushCache.get(brushKey);
       if (!prepared) {
-        const { ink: nativeInk, W: nw, H: nh } = source.readBrush();
+        const { ink: nativeInk, W: nw, H: nh } = framed ? gengaDougaReadNativeInk(img, dr, pw, ph, true) : gengaDougaLineInk(auto, img, dr, pw, ph);
         const xMap = Int32Array.from({ length: nw }, function(_, x) { return Math.floor(x * W / nw); });
         const yMap = Int32Array.from({ length: nh }, function(_, y) { return Math.floor(y * H / nh) * W; });
         const brushInk = ink.slice();
-        const coverage = source.framed ? null : new Uint32Array(W * H);
+        const coverage = framed ? null : new Uint32Array(W * H);
         for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) {
           if (!nativeInk[y * nw + x]) continue;
           const i = yMap[y] + xMap[x];
@@ -135947,145 +135763,81 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         if (coverage) for (let i = 0; i < coverage.length; i++) {
           if (!brushInk[i] && coverage[i] && coverage[i] * 4 >= gengaDougaCellArea(i % W, Math.floor(i / W), W, H, nw, nh) * 3) brushInk[i] = 1;
         }
-        const basins = gengaDougaPrepareBrush(mask, brushInk, W, H);
-        const byteLength = nativeInk.byteLength + basins.byteLength + xMap.byteLength + yMap.byteLength;
-        prepared = { nativeInk, nw, nh, xMap, yMap, basins, byteLength };
-        budgetedMapSet(gengaDougaBrushCache, source.brushKey, prepared, 3, 'mask');
+        const wall = gengaDougaBrushBarriers(brushInk, W, H, true);
+        for (let i = 0; i < wall.length; i++) if (brushInk[i]) wall[i] = 1;
+        const { label: parent, count } = gengaDougaRegions(wall, W, H, { walls: true });
+        const byteLength = nativeInk.byteLength + parent.byteLength + xMap.byteLength + yMap.byteLength;
+        prepared = { nativeInk, nw, nh, xMap, yMap, parent, count, byteLength };
+        budgetedMapSet(gengaDougaBrushCache, brushKey, prepared, 3, 'mask');
       }
       return prepared;
     }
-    function* gengaDougaNativeBrushJob(mask, ink, W, H, fix, source) {
-      const { nativeInk, nw, nh, xMap, yMap, basins } = gengaDougaBrushPrepared(mask, ink, W, H, source);
-      fix.strokes = fix.strokes.map(s => gengaDougaGuideVotes(s, basins.parent, W, H));
-      const labels = gengaDougaBrushLabels(mask, W, H, fix.strokes, basins);
-      const cut = new Uint8Array(W * H), add = new Uint8Array(W * H);
+    function gengaDougaNativeBrush(mask, W, H, prepared, labels) {
+      const { nativeInk, nw, nh, xMap, yMap, parent } = prepared;
       let left = W, top = H, right = -1, bottom = -1;
       for (let i = 0; i < labels.length; i++) {
-        if (labels[i] === 3 && mask[i]) cut[i] = 1;
-        else if (labels[i] === 4 && !mask[i]) add[i] = 1;
-        else continue;
+        if (!labels[i] || labels[i] === mask[i] + 1) continue;
         const y = (i / W) | 0, x = i % W;
         left = Math.min(left, x); right = Math.max(right, x);
         top = Math.min(top, y); bottom = Math.max(bottom, y);
       }
       if (right < 0) return null;
-      const x0 = Math.max(0, Math.ceil((left - 3) * nw / W)), x1 = Math.min(nw, Math.ceil((right + 4) * nw / W));
-      const y0 = Math.max(0, Math.ceil((top - 3) * nh / H)), y1 = Math.min(nh, Math.ceil((bottom + 4) * nh / H));
+      const pad = GENGA_DOUGA_LINE_MAX + 1;
+      const x0 = Math.max(0, Math.floor(left * nw / W) - pad), x1 = Math.min(nw, Math.ceil((right + 1) * nw / W) + pad);
+      const y0 = Math.max(0, Math.floor(top * nh / H) - pad), y1 = Math.min(nh, Math.ceil((bottom + 1) * nh / H) + pad);
       const rw = x1 - x0, rh = y1 - y0, count = rw * rh;
-      const marks = new Uint8Array(count), changed = new Uint8Array(count);
-      for (const { f, add, skipped } of fix.strokes) {
-        const stroke = source.stroke(f, nw, nh, x0, y0, rw, rh);
-        for (let i = stroke.indexOf(1); i >= 0; i = stroke.indexOf(1, i + 1)) {
-          if (skipped?.has(basins.parent[yMap[y0 + Math.floor(i / rw)] + xMap[x0 + i % rw]])) continue;
-          marks[i] = add ? 2 : 1;
-        }
+      const owner = new Uint8Array(count);
+      const pending = new Int32Array(count);
+      const unmarked = 4, line = 8;
+      let unknown = 0;
+      for (let y = 0, i = 0; y < rh; y++) for (let x = 0; x < rw; x++, i++) {
+        const j = yMap[y0 + y] + xMap[x0 + x];
+        if (nativeInk[(y0 + y) * nw + x0 + x]) owner[i] = line;
+        else if (parent[j] >= 0) owner[i] = labels[j] || (unmarked + mask[j] + 1);
+        else unknown++;
       }
-      const resolve = function*(region, value) {
-        if (!region.includes(1)) return;
-        const rim = new Uint8Array(region.length);
-        for (let i = 0; i < rim.length; i++) if (region[i]) {
-          const x = i % W, y = (i / W) | 0;
-          for (let v = Math.max(0, y - 1); v <= Math.min(H - 1, y + 1); v++) {
-            for (let u = Math.max(0, x - 1); u <= Math.min(W - 1, x + 1); u++) {
-              const j = v * W + u;
-              if (!region[j]) rim[i] = rim[j] = 1;
-            }
+      const spread = function(target, limit) {
+        let end = 0;
+        const offer = function(i) {
+          let value = 0;
+          for (let d = 0; d < 4; d++) {
+            const j = gengaSilNeighbor(i, d, rw, count);
+            if (j < 0 || !owner[j] || owner[j] >= line) continue;
+            const next = owner[j];
+            if (!value || (next & 3) > (value & 3) || (next & 3) === (value & 3) && next < value) value = next;
           }
-        }
-        const ids = new Int32Array(count), cells = new Int32Array(count), status = new Uint8Array(count);
-        const fixed = new Uint8Array(count);
-        const paperAt = function(i) { return (y0 + ((i / rw) | 0)) * nw + x0 + i % rw; };
-        for (let i = 0; i < count; i++) {
-          const x = x0 + i % rw, y = y0 + ((i / rw) | 0), j = yMap[y] + xMap[x];
-          const sign = value ? 2 : 1;
-          const drawing = nativeInk[y * nw + x];
-          if (value && !region[j] && !mask[j] && basins.border[basins.parent[j]]) continue;
-          if (mask[j] === value || !rim[j] || drawing) {
-            if (region[j] && (value || !drawing)) {
-              changed[i] = value + 1;
-              fixed[i] = 1;
-            }
-            continue;
+          if (value) {
+            owner[i] = value + line;
+            pending[end++] = i;
           }
-          status[i] = marks[i] === sign ? GENGA_BRUSH_CELL_MARKED : marks[i] === (sign ^ 3) ? GENGA_BRUSH_CELL_OPPOSED
-            : region[j] ? GENGA_BRUSH_CELL_INSIDE : GENGA_BRUSH_CELL_OUTSIDE;
-        }
-        const steps = [-1, 1, -rw, rw];
-        for (let start = 0; start < count; start++) {
-          if (!status[start] || ids[start]) continue;
-          let end = 1, flags = 0, touchesCut = false, touchesKeep = false;
-          cells[0] = start;
-          ids[start] = 1;
-          for (let at = 0; at < end; at++) {
-            const i = cells[at], x = i % rw;
-            flags |= 1 << status[i];
-            for (let d = 0; d < 4; d++) {
-              const j = i + steps[d];
-              if (j < 0 || j >= count || d === 0 && x === 0 || d === 1 && x === rw - 1) continue;
-              if (!status[j]) {
-                if (!nativeInk[paperAt(j)]) {
-                  const coarse = yMap[y0 + ((j / rw) | 0)] + xMap[x0 + j % rw];
-                  if (fixed[j]) touchesCut = true;
-                  else if (mask[coarse] !== value) touchesKeep = true;
-                }
-                continue;
-              }
-              if (ids[j]) continue;
-              ids[j] = end + 1;
-              cells[end++] = j;
-            }
+        };
+        for (let i = 0; i < count; i++) if (owner[i] === target) offer(i);
+        for (let start = 0; start < end && limit > 0; limit--) {
+          const stop = end;
+          for (let at = start; at < stop; at++) owner[pending[at]] -= line;
+          if (limit === 1) break;
+          for (let at = start; at < stop; at++) for (let d = 0; d < 4; d++) {
+            const j = gengaSilNeighbor(pending[at], d, rw, count);
+            if (j >= 0 && owner[j] === target) offer(j);
           }
-          const flip = touchesCut || Boolean(flags & (1 << GENGA_BRUSH_CELL_INSIDE | 1 << GENGA_BRUSH_CELL_MARKED));
-          const contested = flip && (touchesKeep || Boolean(flags & 1 << GENGA_BRUSH_CELL_OPPOSED));
-          let keep = null;
-          if (contested) {
-            const neighbors = new Int32Array(end * 4).fill(-3), costs = new Uint8Array(end * 4);
-            const seeds = new Uint8Array(end);
-            for (let at = 0; at < end; at++) {
-              const i = cells[at], x = i % rw, p = paperAt(i);
-              seeds[at] = status[i] === GENGA_BRUSH_CELL_MARKED ? 1 : status[i] === GENGA_BRUSH_CELL_OPPOSED ? 2 : 0;
-              for (let d = 0; d < 4; d++) {
-                const j = i + steps[d], e = at * 4 + d;
-                if (j < 0 || j >= count || d === 0 && x === 0 || d === 1 && x === rw - 1) continue;
-                if (status[j] && ids[j]) neighbors[e] = ids[j] - 1;
-                else {
-                  const coarse = yMap[y0 + ((j / rw) | 0)] + xMap[x0 + j % rw];
-                  const q = p + (d < 2 ? steps[d] : d === 2 ? -nw : nw);
-                  if (nativeInk[q]) {
-                    neighbors[e] = region[coarse] ? -1 : -2;
-                    costs[e] = 1;
-                  } else if (fixed[j] || mask[coarse] !== value) {
-                    neighbors[e] = fixed[j] ? -1 : -2;
-                    costs[e] = GENGA_BRUSH_PAPER_CROSS_COST;
-                  }
-                }
-              }
-            }
-            keep = yield [neighbors, seeds, costs, end];
-          }
-          for (let at = 0; at < end; at++) {
-            const i = cells[at];
-            if (flip && (keep ? keep[at] >= 0 : status[i] !== GENGA_BRUSH_CELL_OPPOSED)) changed[i] = value + 1;
-            status[i] = 0;
-          }
+          start = stop;
         }
       };
-      yield* resolve(cut, 0);
-      yield* resolve(add, 1);
-      const cuts = cut.includes(1) ? cut : null;
-      const centerFallback = cuts ?
-        gengaDougaBrushLineCenter(changed, nativeInk, mask, xMap, yMap, nw, nh, x0, y0, rw, rh) : 0;
-      gengaDougaBrushSeams(changed, nativeInk, mask, xMap, yMap, nw, x0, y0, rw, rh);
+      if (unknown) spread(0, Infinity);
+      spread(line, GENGA_DOUGA_LINE_MAX);
       const nativeMask = new Uint8Array(nw * nh);
       for (let y = 0; y < nh; y++) {
         const row = y * nw, coarse = yMap[y];
         if (y && coarse === yMap[y - 1]) nativeMask.copyWithin(row, row - nw, row);
         else for (let x = 0; x < nw; x++) nativeMask[row + x] = mask[coarse + xMap[x]];
       }
+      const cuts = new Uint8Array(mask.length);
       const delta = new Int32Array(W * H), detail = new Uint8Array(Math.ceil(count / 8));
       for (let y = 0; y < rh; y++) for (let x = 0; x < rw; x++) {
         const k = y * rw + x, i = (y0 + y) * nw + x0 + x;
-        const edit = changed[k], v = edit - 1, updated = edit && v !== nativeMask[i];
+        const edit = owner[k];
+        if (!edit || edit >= unmarked) continue;
+        const v = edit - 1, updated = v !== nativeMask[i];
         if (updated || nativeInk[i]) detail[k >> 3] |= 1 << (k & 7);
         if (!updated) continue;
         delta[yMap[y0 + y] + xMap[x0 + x]] += v - nativeMask[i];
@@ -136096,8 +135848,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         if (!delta[i]) continue;
         const area = gengaDougaCellArea(x, y, W, H, nw, nh);
         mask[i] = +((mask[i] * area + delta[i]) * 2 >= area);
+        if (!mask[i]) cuts[i] = 1;
       }
-      return { mask: nativeMask, W: nw, H: nh, x0, y0, rw, rh, detail, ink: nativeInk, centerFallback, cuts };
+      return { mask: nativeMask, W: nw, H: nh, x0, y0, rw, rh, detail, ink: nativeInk, cuts: cuts.includes(1) ? cuts : null };
     }
 
     const GENGA_DOUGA_NOTCH_DEPTH = 0.6, GENGA_DOUGA_NOTCH_HEIGHT = 0.16, GENGA_DOUGA_PICK_KEEP = 0.75;
@@ -136229,8 +135982,13 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         return { mask, ink, W, H, cuts, empty: tagsOnly ? emptyBeforeTags : !mask.includes(1), native, byteLength, r };
       };
       if (!fix.strokes.length) return finish(null);
-      const job = gengaDougaNativeBrushJob(mask, ink, W, H, fix, gengaDougaBrushSource(img, dr, pw, ph, auto));
-      return runJob ? runJob(job).then(finish) : finish(gengaDougaNativeBrush(job));
+      const prepared = gengaDougaBrushPrepared(img, dr, pw, ph, auto);
+      const { parent, count } = prepared;
+      for (const s of fix.strokes) gengaDougaGuideVotes(s, parent, W, H);
+      const seed = gengaDougaGuideSeeds(fix.strokes, parent, count, W, H);
+      const job = [parent, seed, W, H, mask];
+      const apply = labels => finish(gengaDougaNativeBrush(mask, W, H, prepared, labels));
+      return runJob ? runJob(job).then(apply) : apply(gengaDougaGuideField(...job));
     }
     function gengaDougaComponents(env, W, H, withBounds) {
       return gengaDougaRegions(env, W, H, { withBounds });
@@ -136265,10 +136023,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       return area;
     }
-    function gengaDougaRegions(env, W, H, { withBounds = false, walls }) {
+    function gengaDougaRegions(env, W, H, { withBounds = false, walls = false }) {
       const N = W * H, label = new Int32Array(N), q = new Int32Array(N), comps = [];
       let count = 0;
-      if (walls) for (let i = 0; i < N; i++) if (walls[i]) label[i] = -1;
+      if (walls) for (let i = 0; i < N; i++) if (env[i]) label[i] = -1;
       for (let s = 0; s < N; s++) {
         if (label[s] || (!walls && !env[s])) continue;
         const id = ++count, comp = walls ? null : { id, start: s };
@@ -136320,17 +136078,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         auto.byteLength += auto.lineInk.ink.byteLength;
       }
       return auto.lineInk;
-    }
-    function gengaDougaBrushSource(img, dr, pw, ph, auto) {
-      const bounds = gengaSilBounds(dr, pw, ph);
-      return {
-        framed: auto.framed,
-        brushKey: JSON.stringify([gengaDougaPixelKey(dr), pw, ph, auto.r]),
-        readBrush: () => auto.framed ? gengaDougaReadNativeInk(img, dr, pw, ph, true) : gengaDougaLineInk(auto, img, dr, pw, ph),
-        stroke: function(f, w, h, x0, y0, rw, rh) {
-          return gengaDougaShapeMask(f, { ...bounds, x: bounds.x - x0 * pw / w, y: bounds.y - y0 * ph / h }, rw, rh, rw * pw / w, rh * ph / h);
-        }
-      };
     }
     function gengaDougaEnvelopeKey(dr, pw, ph) { return gengaDougaDrawingKey(dr) + '#' + pw + 'x' + ph; }
     const GENGA_DOUGA_STRAY_INK_GAP = 192;
@@ -138694,7 +138441,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           else if (((j / W) | 0) <= hem[j % W]) { neighbors[n * 4 + d] = -1; costs[n * 4 + d] = 24; }
         }
       }
-      const outside = gengaDougaBrushCut(neighbors, new Uint8Array(count), costs, count, weights);
+      const outside = gengaDougaBrushCut(neighbors, costs, count, weights);
       const trimmed = new Uint8Array(N);
       for (let i = 0; i < N; i++) if (band[i] >= 0 && outside[band[i]] >= 0) trimmed[i] = 1;
       const open = new Uint8Array(N);
