@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3927</title>
+  <title>MoArt ver3928</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -28559,6 +28559,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3928, items: [{ja: "元に戻した後の原画の読み込みを修正し、遅れて届いた画像やサムネイルが新しい内容を上書きしないようにしました。音声が後から読み込まれた場合も波形とリップシンクを更新します。", ko: "되돌리기 후 원화가 늦게 표시되는 문제와 뒤늦게 읽은 그림·썸네일이 새 내용을 덮는 문제를 고쳤습니다. 음원이 늦게 열려도 파형과 립싱크를 갱신합니다.", en: "Fixed drawing loads after undo and prevented late reads from replacing newer drawings and thumbnails. Waveforms and lip sync update when audio arrives late.", zh: "修复撤销后原画加载延迟和旧图像、缩略图覆盖新内容的问题。音频稍后加载时也会更新波形和口型同步。"}] },
       { ver: 3927, items: [{ja: "原画の編集直後と開き直したときに、用紙の印刷枠やシルエットの修正範囲が違って見えることがある問題を直しました。FXの補間曲線を変えると移動軌跡の表示も更新されます。プロジェクトを切り替えるときに前の作画範囲やリップシンク解析結果が残る問題も直しました。", ko: "원화 편집 직후와 다시 열었을 때 인쇄 틀 판정이나 실루엣 보정 범위가 달라질 수 있는 문제를 고쳤습니다. FX 보간 곡선을 바꾸면 이동 경로 표시도 갱신됩니다. 프로젝트를 바꿀 때 이전 그림 범위와 립싱크 분석값이 남는 문제도 고쳤습니다.", en: "Fixed inconsistent frame detection and silhouette corrections between editing and reopening a drawing. FX paths also update when the interpolation curve changes. Switching projects clears previous drawing bounds and lip-sync results.", zh: "修复原画编辑后和重新打开时印刷框识别或剪影修正范围可能不一致的问题。更改FX插值曲线后，移动轨迹也会更新。切换项目时会清除之前的绘画范围和口型同步分析结果。"}] },
       { ver: 3926, items: [{ja: "塗り半径を変えても領域指定の線の区切りを再利用します。同じ画像のスキャン判定が変わったときはシルエットを計算し直します。", ko: "채우기 반경을 바꿔도 영역 유도에 쓰는 선 구획을 재사용합니다. 같은 그림의 스캔 판정이 바뀌면 실루엣을 다시 계산합니다.", en: "Changing the fill radius reuses guided regions. Silhouettes are recalculated when the same image switches between scan and drawing modes.", zh: "更改填充半径时复用区域引导的分区。同一图像的扫描判定改变时重新计算剪影。"}] },
       { ver: 3925, items: [{ja: "シルエット診断で塗りのはみ出しを調べる際のメモリ使用量を減らしました。", ko: "실루엣 진단에서 칠이 넘친 곳을 찾을 때 메모리 사용량을 줄였습니다.", en: "Silhouette diagnostics use less memory when checking for excess fill.", zh: "降低了剪影诊断中检测填充溢出时的内存占用。"}] },
@@ -108075,8 +108076,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       finally { paintReleaseCanvas(canvas); }
     }
-    async function gengaStoredDrawingValue(ref, raw, restoreDelta) {
-      if (!raw) return restoreDelta(ref);
+    async function gengaStoredDrawingValue(ref, raw) {
+      if (!raw) return gengaRestoreDeltaChain(ref);
       return await gengaBlobIsTileSet(raw) ? gengaTileSetFromBlob(raw) : raw instanceof Blob ? raw : String(raw);
     }
     function gengaDrawStoreAdopt(ref, value, delta) {
@@ -108084,29 +108085,30 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (delta) gengaScheduleTileEncode(ref, value); else gengaPersistedRefs.add(ref);
       if (!gengaIsTileSet(value)) gengaScheduleWholeRasterConvert(ref);
     }
-    function gengaDrawStoreFaultIn(ref, onReady) {
+    function gengaDrawStoreFaultIn(ref) {
       if (!ref) return null;
       if (state.genga.drawStore.has(ref)) return Promise.resolve(true);
       if (gengaDrawingFailureBlocks(ref, null)) return Promise.resolve(false);
       const hydration = state.genga.hydrateInFlight;
       if (hydration && hydration.promise && hydration.refs.has(ref) && projectIoOwnerCurrent(hydration.owner)) {
-        const ready = hydration.promise.then(function() {
+        return hydration.promise.then(function() {
           if (!projectIoOwnerCurrent(hydration.owner)) return false;
-          return state.genga.drawStore.has(ref) || gengaDrawStoreFaultIn(ref, null);
+          return state.genga.drawStore.has(ref) || gengaDrawStoreFaultIn(ref);
         });
-        if (onReady) ready.then(function(ok) { if (ok) onReady(); });
-        return ready;
       }
       storageRootsChanged();
       const inflight = gengaDrawStoreFaults.get(ref);
-      if (inflight) { if (onReady) inflight.then(function(ok) { if (ok) onReady(); }); return inflight; }
+      if (inflight && projectIoOwnerCurrent(inflight.owner)) return inflight.promise;
       const owner = projectIoOwner();
-      const job = (async function() {
+      const job = { owner, promise: null };
+      gengaDrawStoreFaults.set(ref, job);
+      job.promise = (async function() {
         try {
           const values = await readWorkspaceDbValues(['gd:' + ref], null, true);
           assertProjectIoOwner(owner);
+          if (state.genga.drawStore.has(ref)) return true;
           const raw = values.get('gd:' + ref), delta = !raw;
-          const value = await gengaStoredDrawingValue(ref, raw, gengaRestoreDeltaChain);
+          const value = await gengaStoredDrawingValue(ref, raw);
           assertProjectIoOwner(owner);
           if (!value) {
             const kind = await gengaClassifyMissingDrawing(ref);
@@ -108121,7 +108123,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
             if (!projectIoOwnerCurrent(owner)) { gengaReleaseTileDecodes(value); return false; }
             if (!gengaTileSetDecodedComplete(value)) { gengaReleaseTileDecodes(value); throw new Error('Tile decode failed: ' + ref); }
           }
-          gengaDrawStoreAdopt(ref, value, delta);
+          if (state.genga.drawStore.has(ref)) {
+            if (gengaIsTileSet(value) && state.genga.drawStore.get(ref) !== value) gengaReleaseTileDecodes(value);
+          } else gengaDrawStoreAdopt(ref, value, delta);
           return true;
         } catch (err) {
           if (projectIoOwnerCurrent(owner) && !state.genga.drawStore.has(ref)) {
@@ -108133,9 +108137,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           if (gengaDrawStoreFaults.get(ref) === job) gengaDrawStoreFaults.delete(ref);
         }
       })();
-      gengaDrawStoreFaults.set(ref, job);
-      if (onReady) job.then(function(ok) { if (ok && projectIoOwnerCurrent(owner)) onReady(); });
-      return job;
+      return job.promise;
     }
     async function gengaPreparePortableDrawings(project, owner, options) {
       const asBlob = Boolean(options && options.asBlob), skipRefs = options && options.skipRefs, keepTiles = Boolean(options && options.keepTiles);
@@ -108178,7 +108180,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
             else if (raw != null) value = raw instanceof Blob ? (asBlob ? raw : await gengaBlobToDataUrl(raw)) : String(raw);
             else {
               gengaRearmDrawingRetry({ ref: ref });
-              await gengaDrawStoreFaultIn(ref, null);
+              await gengaDrawStoreFaultIn(ref);
               value = state.genga.drawStore.get(ref);
             }
             assertProjectIoOwner(owner);
@@ -108449,21 +108451,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         png: b.slice(c.bodyAt, b.size, 'image/png')
       };
     }
-    const gengaDeltaRestores = new Map();
-    function gengaRestoreDeltaChain(ref) {
-      const inflight = gengaDeltaRestores.get(ref);
-      if (inflight) return inflight;
-      const job = gengaRestoreDeltaChainRun(ref).then(function(ts) {
-        gengaDeltaRestores.delete(ref);
-        return ts;
-      }, function(err) {
-        gengaDeltaRestores.delete(ref);
-        throw err;
-      });
-      gengaDeltaRestores.set(ref, job);
-      return job;
-    }
-    async function gengaRestoreDeltaChainRun(ref) {
+    async function gengaRestoreDeltaChain(ref) {
       const chain = [];
       let cur = ref;
       let baseTs = null, baseWhole = null, baseOwned = false;
@@ -110787,7 +110775,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (dr.tileSet) {
         start = function() { return gengaTileSetDecode(dr.tileSet).then(function() { return gengaTileSetDecodedComplete(dr.tileSet); }); };
       } else if (dr.evicted) {
-        start = function() { return gengaDrawStoreFaultIn(dr.ref, null); };
+        start = function() { return gengaDrawStoreFaultIn(dr.ref); };
       } else if (dr.deltaPending) {
         start = function() { return new Promise(function(resolve) { gengaRequestDeltaCollapse(dr.ref, function() { resolve(gengaIsTileSet(state.genga.drawStore.get(dr.ref))); }); }); };
       } else if (typeof dr.dataUrl === 'string' && dr.dataUrl) {
@@ -110805,18 +110793,19 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         return strokes ? { status: 'ready', drawing: dr, strokes: strokes } : { status: 'error' };
       }
       let job = gengaDrawingReadyJobs.get(key);
-      if (!job) {
-        job = { callbacks: new Set(), promise: null };
+      if (!job || job.source !== source || !projectIoOwnerCurrent(job.owner)) {
+        job = { owner: projectIoOwner(), source, callbacks: new Set(), promise: null };
         gengaDrawingReadyJobs.set(key, job);
         const failureBefore = gengaDrawingFailures.get(key);
         job.promise = Promise.resolve().then(function() {
-          return gengaDrawingReadyJobs.get(key) === job ? start() : false;
+          return gengaDrawingReadyJobs.get(key) === job && projectIoOwnerCurrent(job.owner) ? start() : false;
         }).catch(function(error) {
           console.error('[genga] drawing preparation failed', error);
           return false;
         }).then(function(ok) {
           if (gengaDrawingReadyJobs.get(key) !== job) return;
           gengaDrawingReadyJobs.delete(key);
+          if (!projectIoOwnerCurrent(job.owner)) return;
           if (!ok && gengaDrawingFailures.get(key) === failureBefore) gengaNoteDrawingFailure(key, source, 'retryable');
           job.callbacks.forEach(function(fn) {
             try { fn(); } catch (error) { console.error('[genga] drawing ready consumer failed', error); }
@@ -111036,8 +111025,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
               assertProjectIoOwner(owner);
               let value = null, published = false;
               try {
+                if (!prepared && state.genga.drawStore.has(ref)) continue;
                 const raw = values.get('gd:' + ref), delta = !raw, kept = !prepared || delta || requiredRefs.has(ref);
-                value = await gengaStoredDrawingValue(ref, raw, prepared ? gengaRestoreDeltaChainRun : gengaRestoreDeltaChain);
+                value = await gengaStoredDrawingValue(ref, raw);
                 if (!kept && value instanceof Blob && !await gengaStoredBlobReadable(value, owner)) value = null;
                 assertProjectIoOwner(owner);
                 if (!value) {
@@ -111053,8 +111043,13 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
                   await gengaTileSetDecode(value);
                   assertProjectIoOwner(owner);
                 }
-                if (!prepared) gengaDrawStoreAdopt(ref, value, delta);
-                else {
+                if (!prepared) {
+                  if (state.genga.drawStore.has(ref)) {
+                    published = state.genga.drawStore.get(ref) === value;
+                    continue;
+                  }
+                  gengaDrawStoreAdopt(ref, value, delta);
+                } else {
                   if (kept) prepared.drawings.set(ref, value);
                   (delta ? prepared.deltas : prepared.persisted).add(ref);
                 }
@@ -111062,7 +111057,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
                 const thumb = values.get('gt:' + ref);
                 const thumbUrl = thumb instanceof Blob ? await gengaBlobToDataUrl(thumb) : (typeof thumb === 'string' ? thumb : '');
                 assertProjectIoOwner(owner);
-                if (thumbUrl) (prepared ? prepared.thumbs : gengaThumbCache).set(ref, thumbUrl);
+                if (thumbUrl && prepared) prepared.thumbs.set(ref, thumbUrl);
+                else if (thumbUrl && state.genga.drawStore.get(ref) === value && !gengaThumbCache.has(ref)) gengaThumbCache.set(ref, thumbUrl);
                 loaded++;
               } catch (error) {
                 if (prepared || !projectIoOwnerCurrent(owner)) throw error;
@@ -111131,12 +111127,13 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
     function gengaPublishAudioSource(ref, source) {
       if (state.genga.audioStore.get(ref) === source) return;
-      if (state.genga.audioStore.has(ref)) invalidateGengaAudioSource(ref);
+      invalidateGengaAudioSource(ref);
       state.genga.audioStore.set(ref, source);
     }
 
     function invalidateGengaAudioSource(ref) {
       invalidateAudioSource(gengaAudioSourceKey(ref));
+      gengaInvalidateLipsyncAnalysis(ref);
       gengaReleaseBlobUrl('audio:' + ref);
     }
 
@@ -111189,12 +111186,20 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const values = await readWorkspaceDbValues(list.map(function(ref) { return 'ga:' + ref; }), null, !!prepared);
         assertProjectIoOwner(owner);
         const missing = new Set();
+        let updated = false;
         for (const ref of list) {
+          if (!prepared && state.genga.audioStore.has(ref)) continue;
           const value = values.get('ga:' + ref);
           if (!audioRecordValid('ga:' + ref, value)) { missing.add(ref); continue; }
-          const url = value;
-          assertProjectIoOwner(owner);
-          if (url) (prepared || state.genga.audioStore).set(ref, url);
+          if (prepared) prepared.set(ref, value);
+          else {
+            gengaPublishAudioSource(ref, value);
+            updated = true;
+          }
+        }
+        if (updated && project === state.project) {
+          scheduleAudioWaveformRepaint();
+          gengaLipsyncUpdateHud();
         }
         if (preparedMissing) for (const ref of missing) preparedMissing.add(ref);
         if (!prepared && owner.project === project && missing.size) {
@@ -121378,10 +121383,20 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return { arr: arr, lips: lips, speak: speak, stretch: stretch };
     }
     const gengaLipsyncAudioCache = new Map();
+    function gengaInvalidateLipsyncAnalysis(ref) {
+      const prefix = ref == null ? null : JSON.stringify(ref) + '|';
+      for (const cache of [gengaLipsyncAudioCache, gengaLipsyncVowelCache, gengaLipsyncClipTracks, gengaLipsyncSpectrumCache]) {
+        if (!prefix) cache.clear();
+        else for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
+      }
+    }
+    function gengaLipsyncSpectrumKey(clip) {
+      return [JSON.stringify(clip.ref), Number(clip.sourceOffsetSec) || 0, Number(clip.durationSec) || 0].join('|');
+    }
     function gengaLipsyncPruneCache(map, keepKey) {
       const gt = state.project.gengaTimeline, keep = new Set(keepKey ? [keepKey] : []);
       if (gt) (gt.audioClips || []).forEach(function(clip) {
-        if (map === gengaLipsyncSpectrumCache) keep.add([clip.ref, Number(clip.sourceOffsetSec) || 0, Number(clip.durationSec) || 0].join('|'));
+        if (map === gengaLipsyncSpectrumCache) keep.add(gengaLipsyncSpectrumKey(clip));
         else if (map === gengaLipsyncVowelCache) keep.add(gengaLipsyncVowelKey(clip, gengaMediaFps(gt)));
         else keep.add(gengaLipsyncAudioKey(clip, gengaMediaFps(gt), gengaLipsyncSettings(gt)));
       });
@@ -121398,7 +121413,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
     }
     function gengaLipsyncAudioKey(clip, fps, settings) {
-      return [clip.ref, fps, Number(clip.sourceOffsetSec) || 0, Number(clip.durationSec) || 0, settings.bandLo, settings.bandHi].join('|');
+      return [gengaLipsyncVowelKey(clip, fps), settings.bandLo, settings.bandHi].join('|');
     }
     function gengaLipsyncSource(ref) {
       return gengaPcmAudioSource(ref).then(function(pcm) {
@@ -121532,7 +121547,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     const GENGA_LIPSYNC_VOWEL_SURE = 0.8;
     const GENGA_LIPSYNC_MFCC = { rate: 16000, win: 400, hop: 160, nfft: 512, mel: 26, lo: 80, hi: 7600, ceps: 12 };
     const gengaLipsyncVowelCache = new Map();
-    function gengaLipsyncVowelKey(clip, fps) { return [clip.ref, fps, Number(clip.sourceOffsetSec) || 0, Number(clip.durationSec) || 0].join('|'); }
+    function gengaLipsyncVowelKey(clip, fps) { return gengaLipsyncSpectrumKey(clip) + '|' + fps; }
     function gengaLipsyncVowelJob(gt, clip, settings) {
       if (!settings.audio) return null;
       const fps = gengaMediaFps(gt);
@@ -122853,7 +122868,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
     const gengaLipsyncSpectrumCache = new Map();
     function gengaLipsyncClipSpectrum(clip) {
-      const key = [clip.ref, Number(clip.sourceOffsetSec) || 0, Number(clip.durationSec) || 0].join('|');
+      const key = gengaLipsyncSpectrumKey(clip);
       if (gengaLipsyncSpectrumCache.has(key)) {
         const hit = gengaLipsyncSpectrumCache.get(key);
         gengaLipsyncSpectrumCache.delete(key);
@@ -142775,10 +142790,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       gengaDrawingReadyJobs.clear();
       gengaDrawingFailures.clear();
       gengaDrawnBoundsCache.clear();
-      gengaLipsyncAudioCache.clear();
-      gengaLipsyncVowelCache.clear();
-      gengaLipsyncClipTracks.clear();
-      gengaLipsyncSpectrumCache.clear();
+      gengaInvalidateLipsyncAnalysis();
       gengaDrawStoreFaults.clear();
       paintReleaseCanvas(gengaPreviewRender.composite);
       gengaPreviewRender.composite = null;
