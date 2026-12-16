@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3938</title>
+  <title>MoArt ver3939</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -28587,6 +28587,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3939, items: [{ja: "クリッピング先が異なるレイヤーの中割が欠ける問題を修正しました。タイムラプスにクリッピングとフォルダーの不透明度の変更を反映し、タイムラインを切り替えても録画待ちの絵を保ちます。", ko: "서로 다른 밑그림에 클리핑한 레이어의 중간 그림이 잘리는 문제를 고쳤습니다. 타임랩스에 클리핑과 폴더 불투명도 변경이 반영되고, 타임라인을 바꿔도 녹화 대기 중인 그림이 유지됩니다.", en: "Fixed missing in-betweens on layers clipped to different bases. Timelapses now record clipping and folder opacity changes and keep pending frames when you switch timelines.", zh: "修复了剪贴到不同底层的图层丢失中间画的问题。延时录像会记录剪贴和文件夹不透明度的变化，切换时间轴时也会保留待录制的画面。" }] },
       { ver: 3938, items: [{ja: "レイヤーをまとめて複製したときや原画の先頭を短くしたときに、輪郭対応の点を保ちます。空きコマから中割に移ったときも、輪郭対応を開けます。", ko: "윤곽 대응에 참여한 레이어를 함께 복사하거나 원화 노출의 앞부분을 줄여도 대응점이 유지됩니다. 빈 칸에서 중간 그림으로 옮겨도 윤곽 대응을 열 수 있습니다.", en: "Outline points are preserved when you copy all participating layers together or trim the start of an exposure. You can open Outline matching after moving from a gap to an in-between.", zh: "同时复制参与轮廓对应的所有图层或缩短曝光的开头时，会保留对应点。从空帧移到中间画后也能打开轮廓对应。" }] },
       { ver: 3937, items: [{ja: "タイムラプスの完成アニメーションに繰り返しと口パクを反映し、シルエット診断の色が録画に残る問題を修正しました。スポイトと用紙設定は必要な絵を読み込んでから表示を更新します。", ko: "타임랩스의 완성 애니메이션에 반복과 입 모양을 반영하고 실루엣 진단 색이 녹화되는 문제를 고쳤습니다. 스포이트와 용지 설정은 필요한 그림을 읽은 뒤 결과를 표시합니다.", en: "Finished animations in timelapses now include repeats and lip sync. Silhouette diagnostics no longer appear in recordings. The eyedropper and paper preview wait for drawings to load.", zh: "延时录像中的完成动画现已反映循环和口型，录制时不再显示剪影诊断色。吸管和纸张设置预览会等待原画加载完成。" }] },
       { ver: 3936, items: [{ja: "輪郭対応を閉じてすぐ開き直しても編集できるようにしました。点の引き継ぎをオンにすると、前の区間に合う点がないときは次の区間も調べます。", ko: "윤곽 대응 창을 닫자마자 다시 열어도 편집할 수 있습니다. 원화 간 짝 표시를 켰을 때 앞 구간에 맞는 점이 없으면 뒤 구간에서도 찾습니다.", en: "Outline matching remains editable when reopened immediately. Turning on Follow points now checks the next interval if no points match in the previous one.", zh: "关闭轮廓对应窗口后立即重新打开也能继续编辑。开启跨原画显示对应点后，如果前一区间没有匹配的点，还会查找后一区间。" }] },
@@ -86093,9 +86094,17 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       drawingRecordingUpdateWindow();
     }
     function drawingRecordingTarget(surface) {
-      const kind = state.project.kind, cutId = currentPicturePanelId();
-      let frame = kind === 'genga' ? gengaCurrentFrame() : Math.max(0, Math.round(state.conte.videoPlayheadFrames || 0));
-      if (kind !== 'genga' && surface !== 'page') {
+      const kind = state.project.kind;
+      if (kind === 'genga') {
+        const gt = state.project.gengaTimeline, frame = gengaCurrentFrame(), dougaFill = gengaDougaFillActive();
+        const refs = new Set(), add = dr => { if (dr?.ref) refs.add(dr.ref); };
+        const fallbacks = gengaForEachFrameRasterSource(gt, frame, { playback: false, output: { dougaFill }, visit: add });
+        gengaVisitTweenFallbacks(gt, fallbacks, add);
+        return { kind, frame, gt, dougaFill, refs };
+      }
+      const cutId = currentPicturePanelId();
+      let frame = Math.max(0, Math.round(state.conte.videoPlayheadFrames || 0));
+      if (surface !== 'page') {
         const selected = videoSlotForCutCached(state.project, cutId), current = videoSlotAtFrame(state.project, frame);
         if (selected && (!current || !current.cut || current.cut.id !== cutId)) frame = selected.startFrame;
       }
@@ -86121,11 +86130,19 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
     function drawingRecordingOwnerCurrent(runtime) {
       return Boolean(runtime) && !runtime.failed && drawingRecordingState.runtime === runtime && runtime.epoch === drawingRecordingState.epoch && runtime.projectId === state.project.projectId;
     }
+    function drawingRecordingRemovePending(runtime, key) {
+      const target = runtime.pending.get(key);
+      if (target?.refs) storageLeaseChange(gengaSaveLeaseRefs, target.refs, -1);
+      runtime.pending.delete(key);
+    }
+    function drawingRecordingClearPending(runtime) {
+      for (const key of runtime.pending.keys()) drawingRecordingRemovePending(runtime, key);
+    }
     function drawingRecordingFail(runtime, error) {
       if (!drawingRecordingOwnerCurrent(runtime)) return;
       runtime.failed = true;
       runtime.active = false;
-      runtime.pending.clear();
+      drawingRecordingClearPending(runtime);
       clearTimeout(runtime.timer);
       runtime.timer = null;
       const encoder = runtime.encoder;
@@ -86152,7 +86169,8 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         Array.isArray(d.strokes) ? d.strokes.length : 0, Boolean(d.dataUrl)] : null; };
       const gengaLayer = function(layer) {
         const l = layer && (layer.layer || layer) || {};
-        return [pick(l, ['id', 'role', 'folderId', 'visible', 'opacity', 'blend', 'fxEnabled', 'fx', 'preBehavior', 'postBehavior', 'paperSide']),
+        return [pick(l, ['id', 'role', 'folderId', 'cellGroupId', 'visible', 'opacity', 'blend', 'blendModel', 'clip', 'folderBlend', 'fxEnabled', 'fx', 'paperSide']),
+          gengaLayerPlaybackSignature(l),
           (l.exposures || []).map(function(e) { return [pick(e, ['id', 'startFrame', 'holdFrames', 'dougaOffsets', 'tsume', 'nakaSerifu', 'silFix', 'outlinePins']),
             gengaExposureCelKey(l, e), gengaCelSilFixes(l, e), gengaExposureExplicitName(l, e), drawing(gengaExposureDrawingDescriptor(l, e))]; })];
       };
@@ -86201,10 +86219,11 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
     function drawingRecordingChanged(surface) {
       if (!drawingRecordingIsActive()) return;
       const runtime = drawingRecordingState.runtime, target = drawingRecordingTarget(surface);
-      const key = JSON.stringify(target);
+      const key = target.kind === 'genga' ? JSON.stringify([target.kind, gengaTimelineId(target.gt), target.frame]) : JSON.stringify(target);
       runtime.revision += 1;
-      runtime.pending.delete(key);
-      runtime.pending.set(key, { target: target, revision: runtime.revision });
+      drawingRecordingRemovePending(runtime, key);
+      if (target.refs) storageLeaseChange(gengaSaveLeaseRefs, target.refs, 1);
+      runtime.pending.set(key, target);
       if (runtime.pending.size > 16) { drawingRecordingFail(runtime, new Error(t('recording.overload'))); return; }
       drawingRecordingSchedule(runtime, 0);
     }
@@ -86212,7 +86231,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const project = state.project;
       let source;
       if (target.kind === 'genga') {
-        const result = gengaReadComposite(target.frame);
+        const result = gengaReadComposite(target.frame, { capture: target });
         if (result.absent) throw new Error(t('status.drawing.unavailable'));
         if (!result.canvas) return null;
         source = result.canvas;
@@ -86251,7 +86270,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const pair = runtime.pending.entries().next().value, key = pair[0], request = pair[1];
       const project = state.project, revision = runtime.revision;
       runtime.running = (async function() {
-        const canvas = await drawingRecordingCapture(request.target);
+        const canvas = await drawingRecordingCapture(request);
         try { await drawingRecordingEncodeCapture(runtime, canvas, project, revision, key, request); }
         finally { paintReleaseCanvas(canvas); }
       })();
@@ -86282,7 +86301,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       }
       if (!drawingRecordingOwnerCurrent(runtime)) return;
       await runtime.encoder.append(canvas);
-      if (runtime.pending.get(key) === request) runtime.pending.delete(key);
+      if (runtime.pending.get(key) === request) drawingRecordingRemovePending(runtime, key);
     }
     async function drawingFlushPending() {
       await paintInputDrain();
@@ -86322,7 +86341,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       if (!runtime) return;
       runtime.active = false; clearTimeout(runtime.timer);
       if (runtime.pending.size) showToast(t('recording.switchPending'), { warn: true });
-      runtime.pending.clear();
+      drawingRecordingClearPending(runtime);
       Promise.resolve(runtime.running).catch(function() {}).then(async function() {
         if (runtime.encoder) await runtime.encoder.close();
       }).catch(function(error) { console.error('[timelapse] close', error); });
@@ -93199,10 +93218,13 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       }
       if (!q || q.running || q.present !== present) return false;
       if (event.type === 'pointercancel') {
-        while (q.entries.length > q.head) {
-          const last = q.entries[q.entries.length - 1];
-          if (!last || !last.samples || last.event.type !== 'pointermove' || last.event.pointerId !== event.pointerId) break;
-          q.entries.pop();
+        for (let i = q.entries.length - 1; i >= q.head; i--) {
+          const queued = q.entries[i].event;
+          if (!queued || queued.pointerId !== event.pointerId) continue;
+          if (queued.type !== 'pointermove' && queued.type !== 'pointerdown') break;
+          q.entries.splice(i, 1);
+          if (i === q.head) q.targetWait = false;
+          if (queued.type === 'pointerdown') break;
         }
       }
       return paintInputQueueEvent(q.owner, event, handler, event.type === 'pointermove' ? coalescedDrawEvents(event) : null, present);
@@ -93210,13 +93232,14 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
     const PAINT_INPUT_TARGET_WAITS = 3;
     function paintInputHoldPress(event, handler, present, ready) {
       let q = paintInputQueueState;
-      if (q && (!q.running || q.sync || q.targetWaits >= PAINT_INPUT_TARGET_WAITS)) return false;
+      if (q && (!q.running || q.sync || q.entries[q.head].waits >= PAINT_INPUT_TARGET_WAITS)) return false;
       if (!q) { paintInputQueueEvent(null, event, handler, null, present, true); q = paintInputQueueState; }
-      q.targetWaits = (q.targetWaits || 0) + 1;
-      q.entries[q.head].held = true;
+      const entry = q.entries[q.head];
+      entry.handler = handler;
+      entry.waits = (entry.waits || 0) + 1;
       q.targetWait = true;
       ready.then(function() {
-        if (!q.targetWait) return;
+        if (!q.targetWait || q.entries[q.head] !== entry) return;
         q.targetWait = false;
         if (!q.sync) paintInputQueuePost(q);
       });
@@ -93224,7 +93247,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
     }
     function paintInputPressWaited() {
       const q = paintInputQueueState, entry = q && q.running ? q.entries[q.head] : null;
-      return Boolean(entry && entry.held);
+      return Boolean(entry?.waits);
     }
     function paintInputDeferAction(action) {
       const q = paintInputQueueState;
@@ -108033,6 +108056,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (state.genga.drawStoreTotal <= budget) return 0;
       const hot = new Set();
       if (keepRef) hot.add(keepRef);
+      const recording = drawingRecordingState.runtime;
+      if (drawingRecordingOwnerCurrent(recording)) recording.pending.values().next().value?.refs?.forEach(ref => hot.add(ref));
       try {
         const gt = state.project.gengaTimeline;
         if (gt) gengaForEachViewDrawing(gt, function(dr) { if (dr?.ref) hot.add(dr.ref); });
@@ -112507,8 +112532,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
     function gengaForEachFrameRasterSource(gt, frame, { playback, output, visit, tweens, through = frame }) {
       const dougaFill = gengaDougaFillActive(output), fallbacks = [];
-      for (const l of gt.layers || []) {
-        if (!gengaLayerInPictures(l) || !gengaLayerDrawsInComposite(l, gt, output)) continue;
+      const layers = gengaPictureLayers(gt);
+      for (const [index, l] of layers.entries()) {
+        if (!gengaPictureLayerDraws(layers, index, gt, output)) continue;
         for (let f = frame; f <= through; f++) {
           const sample = gengaCompositeSample(l, f, playback, gt, output, dougaFill);
           const { drawing, exp, span, tween } = sample;
@@ -130766,6 +130792,12 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       return -1;
     }
+    function gengaPictureLayers(gt, reuse) {
+      return (gt.layers || []).filter(function(l) { return !(reuse && gengaLayerIsPaper(l)) && gengaLayerInPictures(l); });
+    }
+    function gengaPictureLayerDraws(layers, i, gt, output, base = gengaClipBaseIndex(layers, i)) {
+      return gengaLayerDrawsInComposite(layers[i], gt, output) && (base < 0 || gengaLayerDrawsInComposite(layers[base], gt, output));
+    }
     function gengaSoloHides(l) {
       if (!state.genga.soloView) return false;
       return !gengaSoloSelects(l);
@@ -134451,7 +134483,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         belowEmpty = true,
         aboveFoldable = centerIdx >= 0 && !gengaDougaFillActive();
       for (let i = 0; i < layers.length; i++) {
-        const visible = gengaLayerDrawsInComposite(layers[i], gt, output);
+        const visible = gengaPictureLayerDraws(layers, i, gt, output, layerStates[i].base);
         const layerState = layerStates[i];
         layerState.draws = visible;
         if (!visible && i !== centerIdx) continue;
@@ -134595,33 +134627,34 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
     }
 
-    function gengaReadComposite(frame, diagnostics = false) {
+    function gengaReadComposite(frame, { diagnostics = false, capture } = {}) {
       const read = { waits: new Set(), absent: false };
-      const canvas = gengaCompositeFrame(frame, { read, diagnostics });
+      const canvas = gengaCompositeFrame(frame, { read, diagnostics, capture });
       if (canvas?._complete) return { canvas };
       paintReleaseCanvas(canvas);
       if (read.absent) return { absent: true };
       return { pending: read.waits.size ? Promise.all(read.waits) : null };
     }
-    function gengaCompositeSample(layer, frame, playback, gt, output, dougaFill) {
-      const playing = playback || state.genga.playing || Boolean(output);
+    function gengaCompositeSample(layer, frame, playing, gt, output, dougaFill) {
       const rs = gengaResolveExposureSample(layer, frame, playing, gt.totalFrames);
       const e = rs.exp;
       const voice = e && playing ? gengaSerifuResolveDrawing(layer, e, rs.localFrame, gt) : undefined;
       rs.drawing = voice !== undefined ? voice : e ? gengaExposureDrawing(layer, e) : null;
       rs.tween = dougaFill && e ? gengaDougaIndex(e, rs.localFrame - e.startFrame) : -1;
+      rs.output = output;
       rs.span = rs.tween >= 0 ? gengaDougaSpan(layer, e, { output, gt }) : null;
       return rs;
     }
 
-    function gengaCompositeFrame(frame, { pad, noFx, reuse, playback, preparation, diagnostics = reuse, read } = {}) {
-      const gt = preparation ? preparation.gt : state.project.gengaTimeline;
+    function gengaCompositeFrame(frame, { pad, noFx, reuse, preparation, diagnostics = reuse, read, capture } = {}) {
+      const gt = preparation?.gt ?? capture?.gt ?? state.project.gengaTimeline;
       if (!gt) return null;
-      const output = preparation && preparation.output;
+      const output = preparation?.output ?? capture;
+      const playback = Boolean(preparation) || (!capture && state.genga.playing);
       const onReady = preparation ? null : read || scheduleGengaPreviewRedraw;
       const dougaFill = gengaDougaFillActive(output);
       const pw = Math.max(1, gt.paper.w), ph = Math.max(1, gt.paper.h);
-      const layers = (gt.layers || []).filter(function(l) { return !(reuse && gengaLayerIsPaper(l)) && gengaLayerInPictures(l); });
+      const layers = gengaPictureLayers(gt, reuse);
       const sess = (!output && canvasPointerSession('genga-stroke') && frame === canvasPointerSession('genga-stroke').frame) ? canvasPointerSession('genga-stroke') : null;
       let missingArt = 0;
       const layerStates = new Array(layers.length);
@@ -137675,7 +137708,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return dr ? { members:[member], from:[drawing], to:{ exposures:[exp], drs:[dr], loop } } : null;
     }
     function gengaDougaSilhouetteFor(layer, e, k, pw, ph, onReady, images, silhouettes, maxWidth, sample) {
-      const options = { onReady, images, silhouettes, maxWidth };
+      const options = { onReady, images, silhouettes, maxWidth, output: sample?.output };
       const span = sample ? sample.span : gengaDougaSpan(layer, e, options);
       if (!span) return null;
       const sil = gengaDougaSpanImage(span,k,pw,ph,options);
@@ -137699,9 +137732,12 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const shape = (l, rows) => JSON.stringify([l.fxEnabled === false ? null : l.fx || null, l.folderId || '', Boolean(l.clip),
         gengaLayerPlaybackSignature(l), rows.map(x => [x.startFrame, x.holdFrames, x.dougaOffsets || []])]);
       sorted ??= gengaSortedExposures(layer);
+      const layers = gengaPictureLayers(gt), index = layers.findIndex(l => String(l.id) === String(layer.id));
+      const base = gengaClipBaseIndex(layers, index);
+      if (!gengaPictureLayerDraws(layers, index, gt, output, base)) return [];
       const timing = shape(layer, sorted), matches = [];
-      for (const l of gt.layers || []) {
-        if (l.cellGroupId !== layer.cellGroupId || !gengaLayerDrawsInComposite(l, gt, output)) continue;
+      for (const [i, l] of layers.entries()) {
+        if (l.cellGroupId !== layer.cellGroupId || gengaClipBaseIndex(layers, i) !== base || !gengaLayerDrawsInComposite(l, gt, output)) continue;
         const rows = l === layer ? sorted : gengaSortedExposures(l);
         if (l === layer || shape(l, rows) === timing) matches.push({ layer: l, rows });
       }
@@ -138624,12 +138660,12 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const keyOf = d => d ? gengaDougaDrawingKey(d) : null;
       return JSON.stringify([members.map(m => m.layer.id), from.map(keyOf), to.drs.map(keyOf), to.loop, ratio, gengaSilRadiusPx(), gengaPinCacheKey(pins)]);
     }
-    function gengaDougaSpanRatio(span, k, images) {
+    function gengaDougaSpanRatio(span, k, output) {
       const e = span.members[0].e;
-      return k < 0 ? .5 : gengaTsumeRatio(e, k, gengaTsumeChart(e, images));
+      return k < 0 ? .5 : gengaTsumeRatio(e, k, gengaTsumeChart(e, output));
     }
-    function gengaDougaSpanImage(span, k, pw, ph, { onReady, images, silhouettes = gengaDougaCache, maxWidth }) {
-      const t = gengaDougaSpanRatio(span,k,images);
+    function gengaDougaSpanImage(span, k, pw, ph, { onReady, images, silhouettes = gengaDougaCache, maxWidth, output = images }) {
+      const t = gengaDougaSpanRatio(span,k,output);
       const pins = gengaPinInterval(span);
       let key;
       if (maxWidth == null) {
@@ -139098,6 +139134,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     function gengaSilSample() {
       const gt = state.project.gengaTimeline, layer = gt && ensureGengaSelectedLayer();
       if (!gengaLayerDrawsInComposite(layer,gt)) return null;
+      if (layer.clip) {
+        const layers = gengaPictureLayers(gt);
+        if (!gengaPictureLayerDraws(layers, layers.indexOf(layer), gt)) return null;
+      }
       const { exp:e, localFrame } = gengaResolveExposureSample(layer,gengaCurrentFrame());
       return e ? { layer,e,rel:localFrame-e.startFrame,paper:gt.paper } : null;
     }
@@ -141189,7 +141229,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const own = bakeFxRuntime.pick && bakeFxRuntime.pick.project === state.project && bakeFxSourcePixel(p);
       if (own) { applyEyedropperSample(own); return; }
       const frame = gengaCurrentFrame();
-      const { canvas: comp, pending, absent } = gengaReadComposite(frame, true);
+      const { canvas: comp, pending, absent } = gengaReadComposite(frame, { diagnostics: true });
       if (!comp) {
         if (pending) {
           const owner = gengaTimelineViewOwner();
