@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3932</title>
+  <title>MoArt ver3933</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -28585,6 +28585,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3933, items: [{ja: "原画の書き出しでセルや手描き指示が欠ける問題と、自動中割やぼかしに別の絵が使われる問題を修正しました。", ko: "원화 출력에서 셀이나 손그림 지시가 빠지거나 자동동화와 흐림 효과에 다른 그림이 쓰이는 문제를 고쳤습니다.", en: "Fixed missing cels and hand-drawn notes in exports and incorrect source drawings in automatic in-betweens and blur effects.", zh: "修复了导出时赛璐璐和手绘指示缺失，以及自动中间画和模糊效果使用错误原画的问题。" }] },
       { ver: 3932, items: [{ja: "カスタムパネルの画面を閉じると、読み込み中のファイルは反映されません。キーの値が壊れたショートカットファイルを読み込んでも、元の割り当てを保ちます。", ko: "커스텀 패널 창을 닫으면 읽는 중이던 파일을 적용하지 않습니다. 키 값이 손상된 단축키 파일을 가져와도 기존 설정을 유지합니다.", en: "Closing the custom panel dialog cancels pending imports. Shortcut files with invalid key types no longer overwrite bindings.", zh: "关闭自定义面板对话框后不再应用正在读取的文件。快捷键文件中的键值类型有误时保留原有设置。"}] },
       { ver: 3931, items: [{ja: "原画の一括書き出しではカメラ・レイヤーFXの指示画像に元の用紙サイズを使います。必要に応じて自動拡張を選べます。", ko: "원화 일괄 내보내기에서 카메라·레이어 FX 지시 이미지는 원본 용지 크기를 유지합니다. 필요할 때 자동 확장을 선택할 수 있습니다.", en: "Camera and layer FX instructions now use the original paper size in batch exports. Select Auto-expand when needed.", zh: "原画批量导出时，摄影和图层 FX 指示图像默认保留原纸张尺寸。需要时可选择自动扩展。"}] },
       { ver: 3930, items: [{ja: "カスタムパネルを1つずつ書き出して、指定した枠に読み込めます。ショートカットに別の設定ファイルを読み込んでも割り当てを保持します。", ko: "커스텀 패널을 하나씩 내보내고 원하는 칸에 가져올 수 있습니다. 단축키에 다른 설정 파일을 잘못 넣어도 기존 키를 유지합니다.", en: "Export a custom panel and import it into a slot of your choice. Importing an unrelated settings file no longer resets shortcuts.", zh: "可单独导出自定义面板并导入指定位置。误导入其他设置文件时会保留原有快捷键。"}] },
@@ -64642,8 +64643,12 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       { key: 'settings.memory.thumbUrls', bytes: function() { return gengaThumbMapBytes(gengaThumbCache); },
         budget: function() { return gengaThumbBudgetBytes(false); } },
       { key: 'settings.memory.mips', roots: viewMipMemoryRoots, drop: function() { viewMipCache = new WeakMap(); viewMipOwners.clear(); } },
-      { key: 'settings.memory.composite', roots: function() { return [gengaClipScratch, state.genga.fxScratchCv, gengaSilComposite?.canvases]; },
-        drop: function(ownershipOnly) { if (!ownershipOnly) { gengaReleaseCompositeScratch(); gengaFrameStackInvalidate(); } } },
+      { key: 'settings.memory.composite', roots: function() { return [gengaClipScratch, state.genga.fxScratchCv, gengaSilComposite?.canvases, fxMipChainSlot, fxFinalBlurSlot, fxInteractiveSlot, GENGA_FX_INSTR_VIEW, fxInstrLive.art]; },
+        drop: function(ownershipOnly) {
+          fxMipChainSlot = fxFinalBlurSlot = fxInteractiveSlot = null;
+          gengaDropFxInstrView();
+          if (!ownershipOnly) { gengaReleaseCompositeScratch(); gengaFrameStackInvalidate(); }
+        } },
       {
         key: 'settings.memory.otherHistory',
         bytes: function() {
@@ -83992,7 +83997,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
       const img = gengaImageFor(dr, null, cache) || cache.get(key);
       if (!await drawingImageReady(img) || state.project !== owner) return false;
       if (frameImages) frameImages.set(key, img);
-      return true;
+      return img;
     }
 
     function layerDrawingBitmapSource(ref, drawing) {
@@ -100011,13 +100016,16 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         };
       });
     }
-    async function gengaExportEnsureRef(ref, visited) {
+    async function gengaExportEnsureRef(ref, visited, owner) {
       if (visited.has(ref)) throw new Error(t('export.err.missing', ref));
       visited.add(ref);
-      if (!state.genga.drawStore.has(ref)) await gengaDrawStoreFaultIn(ref);
+      if (!state.genga.drawStore.has(ref)) {
+        await gengaDrawStoreFaultIn(ref);
+        assertProjectIoOwner(owner);
+      }
       let value = state.genga.drawStore.get(ref);
       if (gengaIsDrawDelta(value)) {
-        await gengaExportEnsureRef(value.deltaBase, visited);
+        await gengaExportEnsureRef(value.deltaBase, visited, owner);
         value = await gengaAwaitDeltaCollapse(ref);
       }
       if (gengaIsTileSet(value)) {
@@ -100025,6 +100033,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
         await gengaTileSetDecode(value);
         if (!gengaTileSetDecodedComplete(value)) throw new Error(t('export.err.missing', ref));
       }
+      assertProjectIoOwner(owner);
       if (!value || value === 'chain') throw new Error(t('export.err.missing', ref));
       visited.delete(ref);
     }
@@ -100133,14 +100142,11 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
           finally { bitmap.close(); }
           return;
         }
-        if (drawing.ref && !drawing.strokes) await gengaExportEnsureRef(drawing.ref, new Set());
-        const resolved = gengaResolveDrawing(drawing);
-        if (resolved && resolved.dataUrl && !await gengaDecodeIntoCache(resolved)) throw new Error(t('export.err.missing', layer.name));
-        if (!resolved || !gengaDrawDrawingInto(ctx, resolved, canvas.width, canvas.height)) throw new Error(t('export.err.missing', layer.name));
-        if (bounds && !gengaDrawingStrokes(resolved)) {
-          const pixels = gengaPrepareDrawing(resolved),
-            place = gengaDrawingPlacement(pixels.drawing, canvas.width, canvas.height);
-          if (pixels.status === 'ready' && pixels.source && !pixels.strokes && !pixels.tileSet && place.placed) {
+        const pixels = await gengaPrepareExportDrawing(gengaResolveDrawing(drawing));
+        if (!gengaDrawPreparedInto(ctx, pixels, canvas.width, canvas.height)) throw new Error(t('export.err.missing', layer.name));
+        if (bounds && pixels.source && !gengaDrawingStrokes(pixels.drawing)) {
+          const place = gengaDrawingPlacement(pixels.drawing, canvas.width, canvas.height);
+          if (place.placed) {
             return {
               x: Math.round(place.x),
               y: Math.round(place.y),
@@ -106932,10 +106938,13 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const layer = Object.assign({}, group.layer, { fx: Object.assign({}, group.layer.fx, {
           transform: fx.transform.map(function(k) { return Object.assign({}, k, { x: k.x * scale, y: k.y * scale }); }) }) });
         const gtOut = Object.assign({}, gt, { camera: { x: (geometry.frame.x - org.x) * scale, y: (geometry.frame.y - org.y) * scale, w: geometry.frame.w * scale, h: geometry.frame.h * scale } });
-        const plan = await gengaCelMoveInstrPlan(layer, { gt: gtOut, pw: pw, ph: ph, duration: gt.totalFrames, artAt: artAt });
-        if (!plan) continue;
-        const blob = await gengaRenderCelMoveInstructionBlob(gtOut, layer, group.subject, { pw: pw, ph: ph, plan: plan, expandInstrPaper: true });
-        if (blob) out.push({ label: group.name, blob: blob });
+        const artCache = new Map();
+        try {
+          const plan = await gengaCelMoveInstrPlan(layer, { gt: gtOut, pw: pw, ph: ph, duration: gt.totalFrames, artAt, artCache });
+          if (!plan) continue;
+          const blob = await gengaRenderCelMoveInstructionBlob(gtOut, layer, group.subject, { pw: pw, ph: ph, plan: plan, expandInstrPaper: true });
+          if (blob) out.push({ label: group.name, blob: blob });
+        } finally { gengaReleaseInstrArt(artCache); }
       }
       return out;
     }
@@ -110865,7 +110874,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (pixels.strokes) return gengaVectorBakedCanvas(pixels.strokes, Math.max(1, pw), Math.max(1, ph));
       return pixels.source;
     }
-    function gengaDrawDrawingInto(ctx, dr, pw, ph, onReady, cache) {
+    function gengaDrawDrawingInto(ctx, dr, pw, ph, onReady) {
       return gengaDrawPreparedInto(ctx, gengaPrepareDrawing(dr, onReady), pw, ph);
     }
     function gengaDrawPreparedInto(ctx, pixels, pw, ph) {
@@ -112396,11 +112405,13 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     function gengaExportPreparation(gt, opts) {
       const output = opts ? {dougaFill: Boolean(opts.dougaFill)} : null;
       const playback = Boolean(output);
+      const owner = projectIoOwner();
       const images = new Map(), silhouettes = new Map();
       let frameImages = new Map();
       let misses = 0, lipsync = null, closed = false;
       const check = function() {
         if (closed || opts?.shouldCancel?.()) throw new DOMException(t('export.video.status.canceled'), 'AbortError');
+        assertProjectIoOwner(owner);
       };
       return {
         gt: gt,
@@ -112416,13 +112427,14 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           clearMediaOutputImageCache(silhouettes);
         },
         warm: function(onStatus, frames) {
+          check();
           return gengaPreloadExportImages(gt, onStatus, frames, playback, output, images, silhouettes, check);
         },
         prepareFrame: async function(frame) {
           check();
           frameImages.clear();
           const required = new Map();
-          const missing = await gengaEnsureFrameImagesDecoded(gt, frame, playback, output, images, required, check);
+          const missing = await gengaEnsureFrameImagesDecoded(gt, frame, playback, output, images, required, silhouettes, check);
           check();
           frameImages = required;
           misses += missing;
@@ -112444,18 +112456,17 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       };
     }
 
-    function gengaForEachFrameRasterSource(gt, frame, playback, output, visit) {
+    function gengaForEachFrameRasterSource(gt, frame, playback, output, visit, onTween) {
       const dougaFill = gengaDougaFillActive(output);
       (gt.layers || []).forEach(function(l) {
-        if (!gengaLayerDrawsInComposite(l, gt, output)) return;
-        const rs = gengaResolveExposureSample(l, frame, playback);
-        const e = rs.exp;
-        if (!e) return;
-        visit(gengaExposureDrawing(l, e), l, e);
-        const sDr = e.serifuId ? gengaSerifuResolveDrawing(l, e, rs.localFrame, gt) : undefined;
-        if (sDr) visit(sDr, l, e);
-        const k = dougaFill ? gengaDougaIndex(e, rs.localFrame - e.startFrame) : -1;
-        if (k >= 0) visit(gengaDougaNextDrawing(l, e).dr, l, e, k);
+        if (!gengaLayerInPictures(l) || !gengaLayerDrawsInComposite(l, gt, output)) return;
+        const sample = gengaCompositeSample(l, frame, playback, gt, output, dougaFill);
+        const { drawing, span } = sample;
+        if (!span) return visit(drawing);
+        const i = span.members.findIndex(m => m.layer === l);
+        visit(span.from[i]);
+        visit(span.to.drs[i]);
+        onTween(l, sample, i);
       });
     }
     async function gengaPreloadExportImages(gt, onStatus, frames, playback, output, images, silhouetteFrames, check) {
@@ -112463,12 +112474,13 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       check();
       const byKey = new Map(), silhouettes = new Map();
       frames.forEach(function(f) {
-        gengaForEachFrameRasterSource(gt, f, playback, output, function(d, l, e, index) {
+        gengaForEachFrameRasterSource(gt, f, playback, output, function(d) {
           const k = d && d.dataUrl ? gengaRasterCacheKey(d) : null;
           if (k && !byKey.has(k)) byKey.set(k, d);
-          if (index == null) return;
-          if (!silhouettes.has(e)) silhouettes.set(e, { layer: l, indices: new Set() });
-          silhouettes.get(e).indices.add(index);
+          }, function(l, { exp, span, tween }, i) {
+            if (i !== 0) return;
+            if (!silhouettes.has(exp)) silhouettes.set(exp, { span, indices: new Set() });
+            silhouettes.get(exp).indices.add(tween);
         });
       });
       const list = Array.from(byKey.entries()), done = [], size = new Map(), budget = bitmapCacheShareBytes('image');
@@ -112482,7 +112494,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         part.forEach(function(kv, j) {
           tried++;
           if (!ok[j]) { failed++; return; }
-          const b = bitmapEntryBytes(images.get(kv[0]));
+          const b = bitmapEntryBytes(ok[j]);
           done.push(kv[0]);
           size.set(kv[0], b);
           bytes += b;
@@ -112500,8 +112512,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       if (tried === list.length && !lost.length && silhouettes.size) {
         const pw = Math.max(1, Math.round(gt.paper.w)), ph = Math.max(1, Math.round(gt.paper.h));
-        silhouettes.forEach(function({ layer, indices }, e) {
-          for (const k of indices) gengaDougaSilhouetteFor(layer, e, k, pw, ph, null, images, silhouetteFrames);
+        silhouettes.forEach(function({ span, indices }) {
+          for (const k of indices) gengaDougaSpanImage(span, k, pw, ph, { images, silhouettes: silhouetteFrames });
         });
       }
       if (failed > 0) {
@@ -112511,31 +112523,47 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return { failed: failed, total: byKey.size };
     }
 
-    async function gengaEnsureFrameImagesDecoded(gt, frame, playback, output, images, frameImages, check) {
-      const jobs = [];
+    async function gengaEnsureFrameImagesDecoded(gt, frame, playback, output, images, frameImages, silhouettes, check) {
+      const jobs = new Map(), fallbacks = [];
       const need = function(d) {
-        if (d?.tileSet) {
-          if (!gengaTileSetDecodedComplete(d.tileSet)) jobs.push(d);
-          return;
+        if (!d) return;
+        if (d.dataUrl) {
+          const key = gengaRasterCacheKey(d), img = images.get(key);
+          if (img && img.complete && img.naturalWidth) frameImages.set(key, img);
+          else jobs.set(key, d);
+        } else if (d.evicted || d.deltaPending || (d.tileSet && (d.tileSet.pendingBake || !gengaTileSetDecodedComplete(d.tileSet)))) {
+          jobs.set(d.ref || d.tileSet, d);
         }
-        if (!d || !d.dataUrl) return;
-        const key = gengaRasterCacheKey(d);
-        if (!key) return;
-        const img = images.get(key);
-        if (img && img.complete && img.naturalWidth) {
-          frameImages.set(key, img);
-          return;
-        }
-        jobs.push(d);
       };
-      gengaForEachFrameRasterSource(gt, frame, playback, output, need);
-      if (!jobs.length) return 0;
-      const done = await mapMediaOutputDecodes(jobs, function(d) {
+      const decode = async function() {
+        if (!jobs.size) return 0;
+        const done = await mapMediaOutputDecodes(Array.from(jobs.values()), async function(d) {
+          check();
+          try {
+            await gengaPrepareExportDrawing(d, images, frameImages);
+            return true;
+          } catch (error) {
+            if (error.name === 'AbortError') throw error;
+            return false;
+          }
+        });
+        jobs.clear();
         check();
-        if (d.tileSet) return gengaTileSetDecode(d.tileSet).then(() => gengaTileSetDecodedComplete(d.tileSet));
-        return gengaDecodeIntoCache(d, images, frameImages);
+        return done.filter(function(ok) { return !ok; }).length;
+      };
+      gengaForEachFrameRasterSource(gt, frame, playback, output, need, function(layer, sample, i) {
+        const { span, exp } = sample;
+        if (exp.serifuId || (span.from[i] && !span.to.drs[i])) fallbacks.push({ layer, sample });
       });
-      return done.filter(function(ok) { return !ok; }).length;
+      const missing = await decode();
+      if (missing || !fallbacks.length) return missing;
+      const { w, h } = gt.paper;
+      for (const { layer, sample: { span, exp, tween, drawing } } of fallbacks) {
+        if (gengaDougaSpanImage(span, tween, w, h, { images: frameImages, silhouettes })) continue;
+        if (span.members.length > 1) need(gengaDougaSpan(layer, exp, { single: true })?.to.drs[0]);
+        if (exp.serifuId) need(drawing);
+      }
+      return decode();
     }
     function gengaExportResultText(text, misses) {
       return misses ? text + ' — ' + t('msg.export.renderMissingImages', misses) : text;
@@ -113494,42 +113522,30 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return { plan: plan, warnings: warnings };
     }
     state.genga.instrPaperFails = 0;
-    function gengaDrawInstrPaper(ctx, dr, pw, ph) {
+    async function gengaDrawExportPaper(ctx, paper, pw, ph, images) {
+      ctx.save();
       try {
-        if (!gengaDrawDrawingInto(ctx, dr, pw, ph)) throw new Error('Paper pixels unavailable');
-        return true;
+        const pixels = await gengaPrepareExportDrawing(paper.dr, images);
+        ctx.globalCompositeOperation = paper.blend || 'source-over';
+        ctx.globalAlpha = paper.opacity != null ? paper.opacity : 1;
+        if (!gengaDrawPreparedInto(ctx, pixels, pw, ph)) throw new Error('Paper pixels unavailable');
       } catch (error) {
+        if (error.name === 'AbortError') throw error;
         state.genga.instrPaperFails += 1;
         console.warn('[genga] Instruction sheet 用紙 draw failed (total ' + state.genga.instrPaperFails + ')', error);
         if (state.genga.instrPaperFails === 1) gengaShowStatus(t('msg.genga.instrPaperFailed'));
-        return false;
-      }
-    }
-    function gengaDrawExportPaper(ctx, paper, pw, ph, images) {
-      ctx.save();
-      ctx.globalCompositeOperation = paper.blend || 'source-over';
-      ctx.globalAlpha = paper.opacity != null ? paper.opacity : 1;
-      gengaDrawInstrPaper(ctx, paper.dr, pw, ph);
-      ctx.restore();
+      } finally { ctx.restore(); }
     }
 
-    async function gengaCompositeExportMembers(ctx, gt, members, frame, pw, ph, strict, images) {
+    async function gengaCompositeExportMembers(ctx, gt, members, frame, pw, ph, images) {
       const draws = [];
       members.forEach(function(m) {
         const dr = gengaExposureArtworkAt(m, frame);
         if (gengaDrawingHasArt(dr)) draws.push({ m: m, dr: dr });
       });
-      for (const d of draws) {
-        if (!d.dr.ref || d.dr.strokes) continue;
-        try { d.dr = await gengaResolveCelExportDrawing(d.dr); }
-        catch (error) {
-          if (strict) throw error;
-          d.dr = gengaResolveDrawing(d.dr) || d.dr;
-        }
-      }
-      const decoded = await mapMediaOutputDecodes(draws, function(d) { return d.dr.dataUrl ? gengaDecodeIntoCache(d.dr, images) : true; });
-      const missing = decoded.filter(function(ok) { return !ok; }).length;
-      if (strict && missing) throw new Error(t('msg.export.missingImages', missing, draws.length));
+      await mapMediaOutputDecodes(draws, async function(d) {
+        d.pixels = await gengaPrepareExportDrawing(d.dr, images);
+      });
       const byLayer = new Map(draws.map(function(d) { return [d.m, d]; }));
       compositeDrawItems(ctx, gengaClipDrawItems(gt, members.slice().reverse(), function(m) {
         const d = byLayer.get(m);
@@ -113538,10 +113554,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           blendModel: m.blendModel,
           opacity: m.opacity,
           draw: function(c) {
-          if (gengaDrawDrawingInto(c, d.dr, pw, ph, null, images) === false && strict) throw new Error(t('msg.export.missingImages', 1, draws.length));
+          if (gengaDrawPreparedInto(c, d.pixels, pw, ph) === false) throw new Error(t('msg.export.missingImages', 1, draws.length));
         }
         } : null;
-      }), strict ? { throwOnError: true } : undefined);
+      }), { throwOnError: true });
       return draws.length;
     }
     function gengaInstructionArtMembers(gt, layer) {
@@ -113558,10 +113574,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         if (revisionBg) { ctx.fillStyle = revisionBg.hex; ctx.fillRect(0, 0, opts.pw, opts.ph); }
         else if (opts.whiteBg) { ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, opts.pw, opts.ph); }
         const paper = opts.paper && gengaDrawingHasArt(opts.paper.dr) ? opts.paper : null;
-        if (paper?.dr?.dataUrl) await gengaDecodeIntoCache(paper.dr, opts.images);
-        if (paper && paper.side === 'bottom') gengaDrawExportPaper(ctx, paper, opts.pw, opts.ph, opts.images);
-        await gengaCompositeExportMembers(ctx, project.gengaTimeline, item.members, item.startFrame, opts.pw, opts.ph, true, opts.images);
-        if (paper && paper.side !== 'bottom') gengaDrawExportPaper(ctx, paper, opts.pw, opts.ph, opts.images);
+        if (paper && paper.side === 'bottom') await gengaDrawExportPaper(ctx, paper, opts.pw, opts.ph, opts.images);
+        await gengaCompositeExportMembers(ctx, project.gengaTimeline, item.members, item.startFrame, opts.pw, opts.ph, opts.images);
+        if (paper && paper.side !== 'bottom') await gengaDrawExportPaper(ctx, paper, opts.pw, opts.ph, opts.images);
         for (const { layer, e, next } of gengaTsumeChartsEndingAt(item.members, item.startFrame)) {
           gengaTsumeDraw(ctx, project.gengaTimeline, layer, e, next, opts.pw, opts.ph);
         }
@@ -113569,9 +113584,20 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         return await canvasToBlob(canvas, mime, opts.format === 'jpeg' ? opts.quality : undefined);
       } finally { paintReleaseCanvas(canvas); }
     }
-    async function gengaResolveCelExportDrawing(dr) {
-      if (dr.ref && !dr.strokes) await gengaExportEnsureRef(dr.ref, new Set());
-      return gengaResolveDrawing(dr) || dr;
+    async function gengaPrepareExportDrawing(dr, images, frameImages) {
+      if (dr?.evicted || dr?.deltaPending || dr?.tileSet?.pendingBake) {
+        await gengaExportEnsureRef(dr.ref, new Set(), projectIoOwner());
+        dr = gengaResolveDrawing(dr);
+      }
+      if (dr?.dataUrl) {
+        const source = await gengaDecodeIntoCache(dr, images, frameImages);
+        if (source) return { status: 'ready', drawing: dr, source };
+      } else {
+        if (dr?.tileSet && !gengaTileSetDecodedComplete(dr.tileSet)) await gengaTileSetDecode(dr.tileSet);
+        const pixels = gengaPrepareDrawing(dr);
+        if (pixels.status === 'ready') return pixels;
+      }
+      throw new Error(t('msg.export.missingImages', 1, 1));
     }
     function gengaCelExportPaper(gt) {
       const p = gengaPaperLayer(gt);
@@ -113599,9 +113625,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const ok = await mapMediaOutputDecodes(Array.from(drawings.values()), async function(dr) {
         if (canceled()) return true;
         try {
-          const r = await gengaResolveCelExportDrawing(dr);
-          return r.dataUrl ? await gengaDecodeIntoCache(r, images) : true;
-        } catch (error) { return false; }
+          await gengaPrepareExportDrawing(dr, images);
+          return true;
+        } catch (error) { if (error.name === 'AbortError') throw error; return false; }
       });
       return { failed: ok.filter(function(v) { return !v; }).length, total: drawings.size };
     }
@@ -114076,9 +114102,11 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const pw = Math.max(1, Math.round((gt && gt.paper && gt.paper.w) || 1));
       const ph = Math.max(1, Math.round((gt && gt.paper && gt.paper.h) || 1));
       const inputSig = gengaInstrModeSig(gt, layer);
-      let plan = null;
-      try { plan = await gengaCelMoveInstrPlan(layer, { gt: gt, pw: pw, ph: ph, duration: gengaShakuFrames(gt) }); }
+      const artCache = new Map();
+      let plan;
+      try { plan = await gengaCelMoveInstrPlan(layer, { gt, pw, ph, duration: gengaShakuFrames(gt), artCache }); }
       catch (error) { console.warn('[instr] ' + (layer && layer.name) + ': cannot measure', error); return 'error'; }
+      finally { gengaReleaseInstrArt(artCache); }
       const mode = gengaInstrModeFromPlan(layer, plan);
       const group = gengaInstrGroupOf(gt, layer);
       const members = group ? group.layers : [layer];
@@ -114111,33 +114139,24 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
     }
     const GENGA_INSTR_MODE_MEMO = new Map();
+    function gengaInstrDrawingKey(layer, e) {
+      const d = gengaExposureDrawingDescriptor(layer, e);
+      return d ? [gengaDrawingCacheKey(d), d.x, d.y, d.w, d.h] : null;
+    }
+    function gengaInstrMemberKey(gt, member) {
+      const layers = gt?.layers || [];
+      const base = member.clip ? gengaClipBaseIndex(layers, layers.indexOf(member)) : -1;
+      return [member.id, member.opacity, member.blend, !!tvpaintBlendOf(member), !!member.clip, layers[base]?.id];
+    }
     function gengaInstrModeSig(gt, layer, preparedGroup) {
       if (!layer) return '';
-      const parts = [Math.round((gt && gt.paper && gt.paper.w) || 0), Math.round((gt && gt.paper && gt.paper.h) || 0), gt && gengaShakuFrames(gt)];
-      const drawingPart = function(d) {
-        if (!d) { parts.push('-'); return; }
-        parts.push(d.ref || ('inline' + d.w + 'x' + d.h), d.w, d.h, d.x, d.y);
-      };
-      ((layer.fx && layer.fx.transform) || []).forEach(function(k) {
-        if (!k) { parts.push('-'); return; }
-        parts.push(k.frame, k.x, k.y, k.scale, k.rot);
-      });
       const group = preparedGroup === undefined ? (gt && gengaInstrGroupOf(gt, layer)) : preparedGroup;
       const art = group ? group.members : gengaInstructionArtMembers(gt, layer);
-      parts.push(gengaFxDirectiveKey(gt, layer, true));
-      (art || [layer]).forEach(function(member) {
-        if (art) {
-          const bi = member.clip && gt ? gengaClipBaseIndex(gt.layers || [], (gt.layers || []).indexOf(member)) : -1;
-          parts.push(member.id, member.opacity, member.blend, member.clip ? 1 : 0, bi >= 0 ? gt.layers[bi].id : '');
-          if (tvpaintBlendOf(member)) parts.push(TVPAINT_BLEND_MODEL);
-        }
-        (member.exposures || []).forEach(function(e) {
-          if (!e) return;
-          parts.push(e.startFrame, e.holdFrames, gengaExposureCelKey(member, e));
-        });
-        gengaForEachLayerDrawing(member, function(drawing) { drawingPart(drawing); });
+      const inputs = (art || [layer]).map(function(m) {
+        return [gengaInstrMemberKey(gt, m), (m.exposures || []).map(e => e && [e.startFrame, e.holdFrames, gengaInstrDrawingKey(m, e)])];
       });
-      return parts.join(',');
+      return JSON.stringify([Math.round(gt?.paper?.w || 0), Math.round(gt?.paper?.h || 0), gt && gengaShakuFrames(gt),
+        gengaFxDirectiveKey(gt, layer, true), inputs]);
     }
     function gengaRememberInstrMode(gt, layer, mode, inputSig) {
       if (!layer || !layer.id) return mode;
@@ -114194,13 +114213,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       });
     }
     // EXTERNAL: HTMLCanvasElement.toBlob() passes null to its callback if serialization fails. https://html.spec.whatwg.org/multipage/canvas.html#dom-canvas-toblob
-    function gengaInstrBlob(canvas) {
-      return new Promise(function(resolve, reject) {
-        canvas.toBlob(function(b) {
-          if (b) resolve(b);
-          else reject(new Error(t('msg.genga.export.instrImageFailed', canvas.width, canvas.height)));
-        }, 'image/png');
-      });
+    async function gengaInstrBlob(canvas) {
+      const { width, height } = canvas;
+      try { return await encodeOutputCanvasAndRelease(canvas, 'image/png'); }
+      catch (error) { throw new Error(t('msg.genga.export.instrImageFailed', width, height), { cause: error }); }
     }
     function instrQuadCentre(c) { return { x: (c[0].x + c[2].x) / 2, y: (c[0].y + c[2].y) / 2 }; }
     function instrTangent(path, index, neighbors) {
@@ -114421,14 +114437,15 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const std = cam ? cam.std : gengaInstructionCameraRect(gt.camera),
         shown = cam ? cam.shown : [];
 
+      const pixels = hasHand ? await gengaPrepareExportDrawing(hand) : null;
       const made = opts.expandInstrPaper
         ? instrCanvasCoveringRects(std ? shown.concat([std]) : shown, pw, ph)
         : gengaOriginalInstrCanvas(pw, ph);
       const canvas = made.canvas, ctx = made.ctx, instrFit = made.fit;
       gengaFillInstrStage(canvas, ctx, opts.stagePaper);
       const paper = opts.paper && gengaDrawingHasArt(opts.paper.dr) ? opts.paper : null;
-      if (paper) gengaDrawExportPaper(ctx, paper, pw, ph);
-      if (hasHand) await gengaDrawInstrHand(ctx, layer, hand, pw, ph);
+      if (paper) await gengaDrawExportPaper(ctx, paper, pw, ph);
+      if (pixels) gengaDrawInstrHand(ctx, layer, pixels, pw, ph);
       if (cam) drawCameraInstruction(ctx, {
         shown: shown,
         std: std,
@@ -114446,19 +114463,21 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
     async function gengaRenderManualInstrBlob(layer, dr, opts) {
       const pw = Math.max(1, Math.round(opts.pw)), ph = Math.max(1, Math.round(opts.ph));
+      const pixels = await gengaPrepareExportDrawing(dr);
       const made = gengaInstrCanvas(pw, ph), ctx = made.ctx;
       if (opts.stagePaper) { ctx.fillStyle = opts.stagePaper.hex; ctx.fillRect(0, 0, pw, ph); }
       const paper = opts.paper && gengaDrawingHasArt(opts.paper.dr) ? opts.paper : null;
-      if (paper) gengaDrawExportPaper(ctx, paper, pw, ph);
-      await gengaDrawInstrHand(ctx, layer, dr, pw, ph);
+      if (paper) await gengaDrawExportPaper(ctx, paper, pw, ph);
+      gengaDrawInstrHand(ctx, layer, pixels, pw, ph);
       return await gengaInstrBlob(made.canvas);
     }
-    async function gengaDrawInstrHand(ctx, layer, dr, pw, ph) {
-      if (!await gengaDecodeIntoCache(dr)) throw new Error(t('msg.export.missingImages', 1, 1));
+    function gengaDrawInstrHand(ctx, layer, pixels, pw, ph, xf) {
       ctx.save();
-      ctx.globalAlpha = layer.opacity != null ? layer.opacity : 1;
-      gengaDrawDrawingInto(ctx, dr, pw, ph);
-      ctx.restore();
+      try {
+        if (xf) gengaApplyFxXform(ctx, xf.fx, xf.inverse, pw, ph);
+        ctx.globalAlpha = layer.opacity != null ? layer.opacity : 1;
+        if (!gengaDrawPreparedInto(ctx, pixels, pw, ph)) throw new Error(t('msg.export.missingImages', 1, 1));
+      } finally { ctx.restore(); }
     }
     function drawCameraInstruction(ctx, o) {
       const scale = o.textScale || Math.max(1, Math.min(o.pw, o.ph) / 900) / o.fit;
@@ -114535,12 +114554,12 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
     const gengaDrawnBoundsCache = new Map();
     function gengaDrawnBounds(dr, pw, ph) {
-      const key = gengaRasterCacheKey(dr) || ((dr && (dr.canvas || dr.tileSet) && dr.ref) ? String(dr.ref) : '');
+      const key = gengaDrawingCacheKey(dr);
       if (!key) return null;
       const at = gengaDrawingPlacementKey(dr) + '|' + pw + 'x' + ph;
       const hit = gengaDrawnBoundsCache.get(key);
       if (hit && hit.at === at) return hit.out;
-      if (!dr.canvas && !dr.tileSet) {
+      if (dr.dataUrl) {
         const img = gengaImageCache.get(key);
         if (!img || !img.complete || !img.naturalWidth) return null;
       }
@@ -114570,13 +114589,32 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       cv.width = pw;
       cv.height = ph;
       const cx = cv.getContext('2d');
-      if (members) {
-        if (!await gengaCompositeExportMembers(cx, gt, members, frame, pw, ph)) return null;
-      } else {
-        if (dr.dataUrl) await gengaDecodeIntoCache(dr);
-        try { gengaDrawDrawingInto(cx, dr, pw, ph); } catch (err) { return null; }
+      let ready = false;
+      try {
+        if (members) ready = !!await gengaCompositeExportMembers(cx, gt, members, frame, pw, ph);
+        else ready = gengaDrawPreparedInto(cx, await gengaPrepareExportDrawing(dr), pw, ph);
+        return ready ? cv : null;
+      } finally { if (!ready) paintReleaseCanvas(cv); }
+    }
+    function gengaReleaseInstrArt(cache) {
+      if (!cache) return;
+      cache.forEach(function(entry) { paintReleaseCanvas(entry.canvas); });
+      cache.clear();
+    }
+    async function gengaInstrArtAt(gt, layer, frame, pw, ph, members, cache, artAt) {
+      const key = artAt ? frame : JSON.stringify([pw, ph, (members || [layer]).map(function(m) {
+        return [gengaInstrMemberKey(gt, m), gengaInstrDrawingKey(m, gengaExposureAt(m, frame))];
+      })]);
+      if (cache.has(key)) return cache.get(key);
+      const canvas = artAt ? await artAt(frame) : await gengaCelArtCanvas(gt, layer, frame, pw, ph, members);
+      try {
+        const entry = { canvas, art: canvas && gengaAlphaBounds(canvas) };
+        cache.set(key, entry);
+        return entry;
+      } catch (error) {
+        paintReleaseCanvas(canvas);
+        throw error;
       }
-      return cv;
     }
     async function gengaCelMoveInstrPlan(layer, opts) {
       const pw = Math.max(1, Math.round(opts.pw)), ph = Math.max(1, Math.round(opts.ph));
@@ -114586,22 +114624,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const members = opts.artAt ? null : group ? group.members : gengaInstructionArtMembers(opts.gt, layer);
 
       const made = opts.artCache || new Map();
-      for (let i = 0; i < states.length; i += 1) {
-        const f = states[i].frame;
-        const key = opts.artAt ? null : (members || [layer]).map(function(m) {
-          const e = gengaExposureAt(m, f);
-          if (!e) return '';
-          return m.id + ':' + gengaExposureCelKey(m, e) + JSON.stringify(gengaCelSilFixes(m, e) || []);
-        }).join('|');
-        const hit = key !== null ? made.get(key) : null;
-        if (hit) {
-          states[i].canvas = hit.canvas;
-          states[i].art = hit.art;
-          continue;
-        }
-        states[i].canvas = opts.artAt ? await opts.artAt(f) : await gengaCelArtCanvas(opts.gt, layer, f, pw, ph, members);
-        states[i].art = states[i].canvas ? gengaAlphaBounds(states[i].canvas) : null;
-        if (key !== null) made.set(key, { canvas: states[i].canvas, art: states[i].art });
+      for (const s of states) {
+        const entry = await gengaInstrArtAt(opts.gt, layer, s.frame, pw, ph, members, made, opts.artAt);
+        s.canvas = entry.canvas;
+        s.art = entry.art;
       }
       const refArt = (states.find(function(s) { return s.art; }) || {}).art;
       if (!refArt) return null;
@@ -114801,7 +114827,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       return words;
     }
     async function gengaRenderCelMoveInstructionBlob(gt, layer, subject, opts) {
-      let plan = (opts && opts.plan) || await gengaCelMoveInstrPlan(layer, Object.assign({}, opts, { gt: gt, duration: gengaShakuFrames(gt) }));
+      let plan = opts.plan;
       if (!plan) return null;
       const original = !opts.screen && !opts.expandInstrPaper;
       if (original) plan = { ...plan, ox: 0, oy: 0, w: plan.pw, h: plan.ph };
@@ -114814,7 +114840,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       gengaFillInstrStage(canvas, ctx, opts.stagePaper);
       ctx.translate(-plan.ox, -plan.oy);
       const paper = opts.paper && gengaDrawingHasArt(opts.paper.dr) ? opts.paper : null;
-      if (paper && paper.side === 'bottom') gengaDrawExportPaper(ctx, paper, pw, ph);
+      if (paper && paper.side === 'bottom') await gengaDrawExportPaper(ctx, paper, pw, ph);
       const std = (gt && gt.camera) ? gengaInstructionCameraRect(gt.camera) : null;
       const scale = 1 / instrFit,
         lw = scale,
@@ -114822,7 +114848,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         fs = Math.max(16, 18 * ts);
       if (std) strokePoly(ctx, cameraRectCorners(std), '#111111', lw);
       gengaDrawCelInstructionArt(ctx, plan, made.raster || instrFit);
-      if (paper && paper.side !== 'bottom') gengaDrawExportPaper(ctx, paper, pw, ph);
+      if (paper && paper.side !== 'bottom') await gengaDrawExportPaper(ctx, paper, pw, ph);
       if (opts.hand) opts.hand(ctx);
       // EXTERNAL: Satsuma recommends marking a distinct feature on the cel, such as a hair tip, so the motion reference can be found on the artwork (撮ま！ p. 18). https://satuma.grupo.jp/free838189
       const originPt = (layer.fx && layer.fx.origin && Number.isFinite(Number(layer.fx.origin.x)) && Number.isFinite(Number(layer.fx.origin.y)))
@@ -115060,8 +115086,9 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const group = gengaInstrGroupOf(gt, layer);
         const members = group ? group.members : gengaInstructionArtMembers(gt, layer);
         for (const frameState of states) {
-          art = await gengaCelArtCanvas(gt, layer, frameState.frame, pw, ph, members);
-          artBox = art ? gengaAlphaBounds(art) : null;
+          const entry = await gengaInstrArtAt(gt, layer, frameState.frame, pw, ph, members, opts.artCache);
+          art = entry.canvas;
+          artBox = entry.art;
           if (artBox) break;
         }
       }
@@ -115178,48 +115205,45 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (!row) return null;
       const dr = gengaInstrSheetDrawing(row);
       if (!gengaDrawingHasArt(dr)) return null;
-      if (!await gengaDecodeIntoCache(dr)) throw new Error(t('msg.export.missingImages', 1, 1));
+      const pixels = await gengaPrepareExportDrawing(dr);
       const states = gengaFxMovedStates(layer, gengaShakuFrames(gt));
       const xf = gengaFxInstrHandXform(row, mode, states && states[0].fx);
       const rect = { x: Number(dr.x) || 0, y: Number(dr.y) || 0, w: Number(dr.w) || pw, h: Number(dr.h) || ph };
       const corners = [{ x: rect.x, y: rect.y }, { x: rect.x + rect.w, y: rect.y }, { x: rect.x + rect.w, y: rect.y + rect.h }, { x: rect.x, y: rect.y + rect.h }];
       return {
         pts: !xf ? corners : xf.inverse ? gengaFxInvQuad(xf.fx, corners, pw, ph) : gengaFxRectCorners(xf.fx, rect, pw, ph),
-        draw: function(ctx) {
-          ctx.save();
-          if (xf) gengaApplyFxXform(ctx, xf.fx, xf.inverse, pw, ph);
-          ctx.globalAlpha = row.opacity != null ? row.opacity : 1;
-          gengaDrawDrawingInto(ctx, dr, pw, ph);
-          ctx.restore();
-        }
+        draw: function(ctx) { gengaDrawInstrHand(ctx, row, pixels, pw, ph, xf); }
       };
     }
     async function gengaRenderFxGroupInstr(gt, group, opts) {
       const l = group.layer, pw = opts.pw, ph = opts.ph;
       const inputSig = gengaInstrModeSig(gt, l, group);
       const want = gengaLayerInstrMode(l);
-      const plan = want === 'tsukepan' ? null : await gengaCelMoveInstrPlan(l, { gt: gt, pw: pw, ph: ph, duration: gengaShakuFrames(gt), artCache: opts.artCache });
-      if (opts.owner) assertProjectIoOwner(opts.owner);
-      if (!plan && want !== 'tsukepan') return null;
-      const resolved = gengaInstrModeFromPlan(l, plan);
-      const mode = opts.owner ? resolved : gengaRememberInstrMode(gt, l, resolved, inputSig);
-      if (mode === null) throw new Error(t('msg.genga.export.instrInputsChanged'));
-      const hand = await gengaFxInstrHandPrep(opts.row, mode, l, gt, pw, ph);
-      const ro = {
-        pw: pw,
-        ph: ph,
-        frameTicks: opts.frameTicks,
-        screen: !!opts.screen,
-        expandInstrPaper: opts.expandInstrPaper,
-        screenArea: opts.screenArea,
-        stagePaper: opts.stagePaper || null,
-        hand: hand ? hand.draw : null,
-        handPts: hand ? hand.pts : null
-      };
-      const result = mode === 'tsukepan'
-        ? await gengaRenderTsukePanInstructionBlob(gt, l, group.subject, Object.assign(ro, { plan: plan }))
-        : await gengaRenderCelMoveInstructionBlob(gt, l, group.subject, Object.assign(ro, { paper: opts.paper, plan: plan }));
-      return result ? { mode: mode, plan: plan, inputSig: inputSig, result: result } : null;
+      const artCache = opts.artCache || new Map();
+      try {
+        const plan = want === 'tsukepan' ? null : await gengaCelMoveInstrPlan(l, { gt: gt, pw: pw, ph: ph, duration: gengaShakuFrames(gt), artCache });
+        if (opts.owner) assertProjectIoOwner(opts.owner);
+        if (!plan && want !== 'tsukepan') return null;
+        const resolved = gengaInstrModeFromPlan(l, plan);
+        const mode = opts.owner ? resolved : gengaRememberInstrMode(gt, l, resolved, inputSig);
+        if (mode === null) throw new Error(t('msg.genga.export.instrInputsChanged'));
+        const hand = await gengaFxInstrHandPrep(opts.row, mode, l, gt, pw, ph);
+        const ro = {
+          artCache, pw: pw,
+          ph: ph,
+          frameTicks: opts.frameTicks,
+          screen: !!opts.screen,
+          expandInstrPaper: opts.expandInstrPaper,
+          screenArea: opts.screenArea,
+          stagePaper: opts.stagePaper || null,
+          hand: hand ? hand.draw : null,
+          handPts: hand ? hand.pts : null
+        };
+        const result = mode === 'tsukepan'
+          ? await gengaRenderTsukePanInstructionBlob(gt, l, group.subject, Object.assign(ro, { plan: plan }))
+          : await gengaRenderCelMoveInstructionBlob(gt, l, group.subject, Object.assign(ro, { paper: opts.paper, plan: plan }));
+        return result ? { mode, inputSig, result } : null;
+      } finally { if (!opts.artCache) gengaReleaseInstrArt(artCache); }
     }
 
     // ## SECTION: Animation batch job execution
@@ -115285,7 +115309,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (opts.includePaper) {
         await gengaFlushPendingDrawingEncodesAsync(undefined, undefined, owner);
         paper = gengaCelExportPaper(gt);
-        if (paper && paper.dr.dataUrl) await gengaDecodeIntoCache(paper.dr);
       }
       const ext = opts.format === 'jpeg' ? 'jpg' : 'png';
       if (!timesheetFpsSupported(gt)) preWarnings.push(t('export.sheet.unsupported'));
@@ -127551,6 +127574,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       stopGengaScrubAudio();
       state.genga.audioLaneEpoch += 1;
       gengaFrameStackInvalidate();
+      gengaDropFxInstrView();
       onionClearGhostCache();
       state.genga.activeCanvas = null;
     }
@@ -131906,7 +131930,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       state.genga.fxLive = null;
       state.genga.fxPreviewInteractive = false;
       fxMipPrebuildPending = false;
-      if (!fxInstrLive.busy) fxInstrLive.art = null;
+      gengaDropLiveInstrArt();
       return live;
     }
     function toggleGengaLayerFxEnabled(layerId) {
@@ -134443,19 +134467,15 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       y1 = Math.min(y1, ph + Math.floor(ph / 2));
       return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
     }
-    function gengaFxBlurContentKey(l, frame, dougaFill, output) {
+    function gengaFxBlurContentKey(l, frame, rs, output) {
       if (!output && state.genga.silDebug) return null;
       if (canvasPointerSession('genga-stamp') && frame === canvasPointerSession('genga-stamp').frame && String(l.id) === canvasPointerSession('genga-stamp').layerId) return null;
       if (canvasPointerSession('genga-stroke') && String(l.id) === String(canvasPointerSession('genga-stroke').layerId)) return null;
       if (gengaSelLifted(state.genga.sel) && String(l.id) === String(state.genga.sel.layerId)) return null;
-      const rs = gengaResolveExposureSample(l, frame);
-      const dr = rs.exp ? gengaExposureDrawing(l, rs.exp) : null;
-      const perFrame = state.genga.playing || (dougaFill && rs.exp && Array.isArray(rs.exp.dougaOffsets) && rs.exp.dougaOffsets.length > 0);
-      const k = dougaFill && rs.exp ? gengaDougaIndex(rs.exp, rs.localFrame - rs.exp.startFrame) : -1;
-      const span = k >= 0 && gengaDougaSpan(l, rs.exp, { output });
+      const { drawing: dr, tween: k, span } = rs;
       const fill = span ? gengaDougaSpanKey(span, gengaPinInterval(span.members, span.to.exposures),
         gengaTsumeRatio(span.members[0].e, k, gengaTsumeChart(span.members[0].e, output))) : '';
-      return JSON.stringify([l.id, rs.exp?.id, gengaDrawingCacheKey(dr), fill, perFrame && rs.localFrame, Boolean(output)]);
+      return JSON.stringify([l.id, rs.exp?.id, gengaDrawingCacheKey(dr), gengaDrawingPlacementKey(dr), fill, Boolean(output)]);
     }
     const gengaClipScratch = { group: null, clip: null, folder: null };
     function gengaReleaseCompositeScratch() {
@@ -134519,13 +134539,14 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
     }
 
-    function gengaCompositeSampleDrawing(l, rs, originalTimelineLayerById, gt, output) {
-      l = originalTimelineLayerById.get(String(l.id)) || l;
-      if (state.genga.playing || output) {
-        const sDr = gengaSerifuResolveDrawing(l, rs.exp, rs.localFrame, gt);
-        if (sDr !== undefined) return sDr;
-      }
-      return gengaExposureDrawing(l, rs.exp);
+    function gengaCompositeSample(layer, frame, playback, gt, output, dougaFill) {
+      const rs = gengaResolveExposureSample(layer, frame, playback || (state.genga.playing && !output), gt.totalFrames);
+      const e = rs.exp;
+      const voice = e && (state.genga.playing || output) ? gengaSerifuResolveDrawing(layer, e, rs.localFrame, gt) : undefined;
+      rs.drawing = voice !== undefined ? voice : e ? gengaExposureDrawing(layer, e) : null;
+      rs.tween = dougaFill && e ? gengaDougaIndex(e, rs.localFrame - e.startFrame) : -1;
+      rs.span = rs.tween >= 0 ? gengaDougaSpan(layer, e, { output, gt }) : null;
+      return rs;
     }
 
     function gengaCompositeFrame(frame, { pad, noFx, reuse, playback, preparation } = {}) {
@@ -134551,8 +134572,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (!clipInk) cx2.clearRect(0, 0, cw, ch);
       if (pad) cx2.setTransform(1, 0, 0, 1, pad, pad);
       const originalTimelineLayerById = new Map((gt.layers || []).map(function(x) { return [String(x.id), x]; }));
-      const sampleOf = function(l) { return gengaResolveExposureSample(originalTimelineLayerById.get(String(l.id)) || l, frame, playback || (state.genga.playing && !output)); };
-      const drawLayerContent = function(target, l) {
+      const sampleOf = function(l) {
+        return gengaCompositeSample(originalTimelineLayerById.get(String(l.id)) || l, frame, playback, gt, output, dougaFill);
+      };
+      const drawLayerContent = function(target, l, sample) {
         let src = null;
         if (sess && String(l.id) === String(sess.layerId)) {
           src = sess.canvas;
@@ -134561,11 +134584,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         } else if (!output && gengaSelLiftedOn(l, frame)) {
           src = gengaSelCompositeFrom(state.genga.sel);
         } else {
-          const rs = sampleOf(l);
-          const e = rs.exp;
-          const k = dougaFill && e ? gengaDougaIndex(e, rs.localFrame - e.startFrame) : -1;
-          if (k >= 0) {
-            const sil = gengaDougaSilhouetteFor(l, e, k, pw, ph, preparation ? null : scheduleGengaPreviewRedraw, preparation?.images, preparation?.silhouettes);
+          const rs = sample || sampleOf(l);
+          const { exp: e, tween: k, drawing: dr } = rs;
+          if (rs.span) {
+            const sil = gengaDougaSilhouetteFor(l, e, k, pw, ph, preparation ? null : scheduleGengaPreviewRedraw, preparation?.images, preparation?.silhouettes, undefined, rs);
             if (sil === 'pending') {
               missingArt++;
               cv._complete = false;
@@ -134579,7 +134601,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
               return;
             }
           }
-          const dr = gengaCompositeSampleDrawing(l, rs, originalTimelineLayerById, gt, output);
           if (gengaDrawingHasArt(dr)) {
             const pixels = reuse && !noFx && bakeFxPreviewPixels(l, e, dr, frame, rs.localFrame)
               || gengaPrepareDrawing(dr, preparation ? null : scheduleGengaPreviewRedraw, preparation?.images);
@@ -134621,17 +134642,14 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           target.globalCompositeOperation = 'source-over';
         }
       };
-      const fxDrawingOf = function(l) {
-        const rs = sampleOf(l);
-        return rs.exp ? gengaCompositeSampleDrawing(l, rs, originalTimelineLayerById, gt, output) : null;
-      };
       const neutral = function(l) { return Object.assign({}, l, { blend: 'source-over', opacity: 1 }); };
       const drawLayer = function(target, l, fx, batch) {
         if (!fx) { drawLayerContent(target, l); return; }
         if (batch && batch.length > 1) {
-          const src = gengaFxSourceRect(batch.map(fxDrawingOf), pw, ph);
+          const samples = batch.map(sampleOf);
+          const src = gengaFxSourceRect(samples.map(function(rs) { return rs.drawing; }), pw, ph);
           const s = gengaFxScratch(src);
-          batch.forEach(function(b) { drawLayerContent(s.ctx, neutral(b)); });
+          batch.forEach(function(b, i) { drawLayerContent(s.ctx, neutral(b), samples[i]); });
           applyLayerFx(target, s.cv, gengaFxPaintOptions(fx, src, pw, ph, 0, null, 1));
           return;
         }
@@ -134642,11 +134660,12 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           ? function(ctx) { drawLayerContent(ctx, neutral(l)); }
           : null;
         const missingBeforeFx = missingArt;
-        const src = fxVectorPaint ? { x: 0, y: 0, w: pw, h: ph } : gengaFxSourceRect([fxDrawingOf(l)], pw, ph);
+        const sample = fxVectorPaint ? null : sampleOf(l);
+        const src = fxVectorPaint ? { x: 0, y: 0, w: pw, h: ph } : gengaFxSourceRect([sample.drawing], pw, ph);
         const s = fxVectorPaint ? null : gengaFxScratch(src);
-        if (s) drawLayerContent(s.ctx, neutral(l));
+        if (s) drawLayerContent(s.ctx, neutral(l), sample);
         const blurType = fxBlurType(l.fx);
-        const ck = !(reuse && bakeFxPreviewOn()) && fx.blur > 0 && (blurType === 'bokeh' || !CANVAS_FILTER_SUPPORTED) ? gengaFxBlurContentKey(l, frame, dougaFill, output) : null;
+        const ck = !(reuse && bakeFxPreviewOn()) && fx.blur > 0 && (blurType === 'bokeh' || !CANVAS_FILTER_SUPPORTED) ? gengaFxBlurContentKey(l, frame, sample, output) : null;
         const fxOptions = gengaFxPaintOptions(fx, src, pw, ph, fx.blur, blurType,
           (l.opacity != null ? l.opacity : 1) * Math.max(0, Math.min(1, fx.opacity)),
           l.blend, ck == null || missingArt !== missingBeforeFx ? null : { contentKey: ck },
@@ -137566,8 +137585,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       for (let k = offsets.length - 1; k >= 0; k--) if (offsets[k] <= rel) return k;
       return -1;
     }
-    function gengaDougaSpan(layer, e, { images, next, single, output = Boolean(images) } = {}) {
-      const group = !single && gengaDougaGroupMembers(layer, e, output);
+    function gengaDougaSpan(layer, e, { images, next, single, gt, output = Boolean(images) } = {}) {
+      const group = !single && gengaDougaGroupMembers(layer, e, output, gengaDougaGroupLayers(layer, output, undefined, gt));
       if (group) {
         const from = group.map(gengaDougaMemberArt), to = gengaDougaGroupNext(group);
         if (to && from.some(Boolean)) return { members:group, from, to };
@@ -137577,14 +137596,15 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const { exp, dr, loop } = next || gengaDougaNextDrawing(layer, e);
       return dr ? { members:[member], from:[drawing], to:{ exposures:[exp], drs:[dr], loop } } : null;
     }
-    function gengaDougaSilhouetteFor(layer, e, k, pw, ph, onReady, images, silhouettes, maxWidth) {
+    function gengaDougaSilhouetteFor(layer, e, k, pw, ph, onReady, images, silhouettes, maxWidth, sample) {
       const options = { onReady, images, silhouettes, maxWidth };
-      const span = gengaDougaSpan(layer,e,options);
+      const span = sample ? sample.span : gengaDougaSpan(layer, e, options);
       if (!span) return null;
       const sil = gengaDougaSpanImage(span,k,pw,ph,options);
       if (span.members.length === 1 || sil === 'pending') return sil;
       if (sil) return String(span.members[0].layer.id) === String(layer.id) ? sil : gengaDougaBlank();
-      const single = gengaDougaSpan(layer,e,{ single:true });
+      const single = gengaDougaSpan(layer, e, { single: true });
+      if (sample) sample.span = single;
       return single && gengaDougaSpanImage(single,k,pw,ph,options);
     }
     state.genga.dougaBlankCanvas = null;
@@ -137596,8 +137616,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       }
       return state.genga.dougaBlankCanvas;
     }
-    function gengaDougaGroupLayers(layer, output, sorted) {
-      const gt = state.project.gengaTimeline;
+    function gengaDougaGroupLayers(layer, output, sorted, gt = state.project.gengaTimeline) {
       if (!gt || !layer?.cellGroupId) return [];
       const shape = (l, rows) => JSON.stringify([l.fxEnabled === false ? null : l.fx || null, l.folderId || '', Boolean(l.clip),
         l.preBehavior || '', l.postBehavior || '', rows.map(x => [x.startFrame, x.holdFrames, x.dougaOffsets || []])]);
@@ -140180,6 +140199,22 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       } finally { ctx.restore(); }
     }
     const GENGA_FX_INSTR_VIEW = new Map();
+    function gengaDropLiveInstrArt() {
+      if (!fxInstrLive.busy) gengaReleaseInstrArt(fxInstrLive.art);
+      fxInstrLive.art = null;
+    }
+    function gengaDropFxInstrView() {
+      GENGA_FX_INSTR_VIEW.forEach(function(c) { paintReleaseCanvas(c.canvas); });
+      GENGA_FX_INSTR_VIEW.clear();
+      state.genga.fxInstrViewSnap = null;
+      clearTimeout(state.genga.fxInstrRecheckTimer);
+      state.genga.fxInstrRecheckTimer = 0;
+      clearTimeout(fxInstrLive.timer);
+      clearTimeout(fxInstrLive.settle);
+      fxInstrLive.timer = fxInstrLive.settle = fxInstrLive.nextAt = 0;
+      gengaDropLiveInstrArt();
+      fxInstrLive.dirty = false;
+    }
     state.genga.fxInstrViewSnap = null;
     state.genga.fxInstrRecheckTimer = 0;
     function gengaFxInstrLive() { return !!(canvasPointerSession('genga-stroke') || state.genga.fxLive || state.genga.camFxLive || canvasPointerSession('genga-camera')); }
@@ -140221,6 +140256,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       fxInstrLive.dirty = false;
       if (!live || live.track !== 'transform' || !gt) return;
       fxInstrLive.busy = true;
+      let art, pending;
       try {
         const liveGt = gengaTimesheetLiveGt(gt);
         const pair = gengaFxInstrPairs(liveGt).pairs.find(function(p) {
@@ -140228,19 +140264,24 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         });
         const entry = pair && GENGA_FX_INSTR_VIEW.get(String(pair.row.id));
         if (!entry) return;
+        art = fxInstrLive.art || (fxInstrLive.art = new Map());
         const done = await gengaRenderFxGroupInstr(liveGt, pair.group, { pw: Math.max(1, Math.round(gt.paper.w)), ph: Math.max(1, Math.round(gt.paper.h)),
-          screen: true, screenArea: GENGA_INSTR_LIVE_MAX_AREA, frameTicks: false, owner: projectIoOwner(), artCache: fxInstrLive.art || (fxInstrLive.art = new Map()) });
-        if (!state.genga.fxLive || state.project.gengaTimeline !== gt || !done || !done.result) return;
+          screen: true, screenArea: GENGA_INSTR_LIVE_MAX_AREA, frameTicks: false, owner: projectIoOwner(), artCache: art });
+        pending = done?.result?.canvas;
+        if (!state.genga.fxLive || fxInstrLive.art !== art || GENGA_FX_INSTR_VIEW.get(String(pair.row.id)) !== entry || state.project.gengaTimeline !== gt || !done || !done.result) return;
         const replaced = entry.canvas;
         Object.assign(entry, { key: null, mode: done.mode, layerId: String(pair.group.layer.id), canvas: done.result.canvas, ox: done.result.ox, oy: done.result.oy, px: done.result.px });
+        pending = null;
         if (replaced && replaced !== entry.canvas) paintReleaseCanvas(replaced);
         if (!fxInstrLive.dirty) fxInstrLive.settle = setTimeout(scheduleGengaPreviewRedraw, 200);
       } catch (e) {
         console.warn('[instr] live FX instruction view failed', e);
       } finally {
+        paintReleaseCanvas(pending);
+        if (art !== fxInstrLive.art) gengaReleaseInstrArt(art);
         fxInstrLive.busy = false;
         fxInstrLive.nextAt = performance.now() + Math.max(120, 6 * (performance.now() - started));
-        if (!state.genga.fxLive) fxInstrLive.art = null;
+        if (!state.genga.fxLive) gengaDropLiveInstrArt();
         else if (fxInstrLive.dirty) gengaFxInstrLiveRefresh();
       }
     }
@@ -140248,17 +140289,21 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       c.busy = true;
       const owner = gengaTimelineViewOwner();
       setTimeout(async function() {
+        let pending;
         try {
-          if (!gengaTimelineViewCurrent(owner)) return;
+          if (!gengaTimelineViewCurrent(owner) || GENGA_FX_INSTR_VIEW.get(id) !== c) return;
           const gt = owner.project.gengaTimeline;
           const pair = gt && gengaFxInstrPairs(gt).pairs.find(function(p) { return p.row && String(p.row.id) === id; });
-          if (!pair) { GENGA_FX_INSTR_VIEW.delete(id); return; }
+          if (!pair) { paintReleaseCanvas(c.canvas); GENGA_FX_INSTR_VIEW.delete(id); return; }
           const styleBefore = gengaLayerLabelStyle(gt, pair.group.layer);
           const pw = Math.max(1, Math.round(gt.paper.w)), ph = Math.max(1, Math.round(gt.paper.h));
           const done = await gengaRenderFxGroupInstr(gt, pair.group, { pw: pw, ph: ph, screen: true, frameTicks: false });
-          if (!gengaTimelineViewCurrent(owner) || state.project.gengaTimeline !== gt || gengaFxInstrLive() ||
+          pending = done?.result?.canvas;
+          if (!gengaTimelineViewCurrent(owner) || GENGA_FX_INSTR_VIEW.get(id) !== c || state.project.gengaTimeline !== gt || gengaFxInstrLive() ||
               (done && gengaInstrModeSig(gt, pair.group.layer, pair.group) !== done.inputSig)) return;
           const r = done && done.result;
+          paintReleaseCanvas(c.canvas);
+          pending = null;
           Object.assign(c, {
             key: gengaFxInstrViewKey(gt, pair.group),
             failed: null,
@@ -140273,15 +140318,22 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         } catch (e) {
           if (!(e && e.message === t('msg.genga.export.instrInputsChanged'))) { console.warn('[instr] FX instruction view failed', e); c.failed = want; }
         } finally {
+          paintReleaseCanvas(pending);
           c.busy = false;
-          state.genga.fxInstrViewSnap = null;
-          scheduleGengaPreviewRedraw();
+          if (GENGA_FX_INSTR_VIEW.get(id) === c) {
+            state.genga.fxInstrViewSnap = null;
+            scheduleGengaPreviewRedraw();
+          }
         }
       }, 0);
     }
     function gengaDrawFxInstrView(ctx, view) {
       const gt = view.gt, rows = gengaFxInstrRows(gt);
-      GENGA_FX_INSTR_VIEW.forEach(function(c, id) { if (!rows.some(function(r) { return String(r.id) === id && gengaLayerDrawsInComposite(r); })) GENGA_FX_INSTR_VIEW.delete(id); });
+      GENGA_FX_INSTR_VIEW.forEach(function(c, id) {
+        if (rows.some(function(r) { return String(r.id) === id && gengaLayerDrawsInComposite(r); })) return;
+        paintReleaseCanvas(c.canvas);
+        GENGA_FX_INSTR_VIEW.delete(id);
+      });
       if (state.genga.playing || !rows.length) return;
       const pw = view.pw, ph = view.ph, snap = gengaFxInstrViewSnapshot(gt);
       rows.forEach(function(row) {
@@ -142865,6 +142917,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       gengaDrawingReadyJobs.clear();
       gengaDrawingFailures.clear();
       gengaDrawnBoundsCache.clear();
+      GENGA_INSTR_MODE_MEMO.clear();
       gengaInvalidateLipsyncAnalysis();
       gengaDrawStoreFaults.clear();
       paintReleaseCanvas(gengaPreviewRender.composite);
