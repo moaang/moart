@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver3949</title>
+  <title>MoArt ver3950</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -28587,6 +28587,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 3950, items: [{ja: "原画の一括書き出しで、保存先を選ぶ前の確認は書き出せる原画が1枚見つかった時点で終了します。", ko: "원화 일괄 출력에서 저장 폴더를 고르기 전에는 출력할 그림을 한 장 찾으면 검사를 마칩니다.", en: "Batch export stops checking for artwork after finding the first exportable drawing before folder selection.", zh: "批量导出原画时，选择保存文件夹前的检查会在找到第一张可导出的原画后结束。" }] },
       { ver: 3949, items: [{ja: "原画の一括書き出しで、ツメ指示表の原画番号と口形の注記を画像ごとに計算し直す処理を省きました。", ko: "원화를 일괄 출력할 때 츠메지시표의 원화 번호와 입 모양 메모를 이미지마다 다시 계산하지 않도록 했습니다.", en: "Batch export reuses drawing numbers and mouth shape notes across spacing charts in each cut.", zh: "批量导出原画时，同一卡内的间距指示表会复用原画编号和口型标注。" }] },
       { ver: 3948, items: [{ja: "原画の一括書き出しで、詰め指示表を載せる原画を画像ごとに探し直す処理を省きました。", ko: "원화를 일괄 출력할 때 츠메지시표를 넣을 원화를 이미지마다 다시 찾지 않도록 했습니다.", en: "Batch export now looks up the key drawings for spacing charts once per layer instead of repeating the search for every image.", zh: "批量导出原画时，每个图层只查找一次需要标注间距指示表的原画，避免逐张重复查找。" }] },
       { ver: 3947, items: [{ja: "ツメ指示の調整中もタイミングを共有するサブレイヤーがプレビューに残ります。次の原画がサブレイヤーにしかない場合も、中割の終点に合わせて指示表を表示・書き出しします。", ko: "츠메지시 간격을 끌 때 타이밍을 공유하는 서브레이어가 미리보기에 남습니다. 다음 그림이 서브레이어에만 있어도 중간 그림의 뒤 원화에 지시표를 표시하고 내보냅니다.", en: "Sublayers with shared timing stay visible while you drag spacing marks. The chart appears and exports on the next key used for the in-between, even when only a sublayer has artwork there.", zh: "拖动中割间距时，共享时间的子图层仍会显示在预览中。即使下一张原画只在子图层上，也会在中割所用的下一张原画上显示和导出指示图。"}] },
@@ -113521,98 +113522,81 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     }
 
     // ## SECTION: Animation batch export planning and rendering
-    function gengaAppendBatchExposureItems(items, layer, visible, { label, identityPrefix = label, plate = false }) {
-      const base = visible.filter(function(m) { return !m.revisionKey; });
-      const revisions = visible.filter(function(m) { return m.revisionKey; });
-      const hasArt = function(member, frame) {
-        return gengaDrawingHasArt(gengaExposureArtworkAt(member, frame));
-      };
-      gengaSortedExposures(layer).forEach(function(exp, index) {
+    function* gengaBatchExposureItems(layer, visible, { label, identityPrefix = label, plate = false }) {
+      const base = visible.filter(m => !m.revisionKey);
+      const revisions = visible.filter(m => m.revisionKey);
+      const hasArt = (member, frame) => gengaDrawingHasArt(gengaExposureArtworkAt(member, frame));
+      for (const [index, exp] of gengaSortedExposures(layer).entries()) {
         const startFrame = exp.startFrame;
-        const hasBase = base.some(function(m) { return hasArt(m, startFrame); });
-        if (!hasBase && !revisions.length) return;
+        const hasBase = base.some(m => hasArt(m, startFrame));
+        if (!hasBase && !revisions.length) continue;
         const numberRaw = gengaExposureNumberText(layer, exp, index + 1) || String(index + 1);
         const identity = identityPrefix + ':' + gengaExposureCelKey(layer, exp);
-        if (hasBase) {
-          const item = { label, numberRaw, identity, startFrame, members: base };
-          if (plate) item.plate = true;
-          items.push(item);
-        }
-        revisions.forEach(function(member) {
+        if (hasBase) yield { label, numberRaw, identity, startFrame, members: base, plate };
+        for (const member of revisions) {
           const revisionSuffix = String(member.revisionSuffix || member.revisionKey || '').trim();
-          if (!revisionSuffix || !hasArt(member, startFrame)) return;
-          const item = {
-            label, numberRaw, identity: identity + ':rev:' + member.id, startFrame,
+          if (!revisionSuffix || !hasArt(member, startFrame)) continue;
+          yield {
+            label, numberRaw, identity: identity + ':rev:' + member.id, startFrame, plate,
             members: [member], revisionSuffix, revisionKey: member.revisionKey
           };
-          if (plate) item.plate = true;
-          items.push(item);
-        });
-      });
+        }
+      }
     }
 
-    function gengaBatchExportItems(gt) {
+    function* gengaBatchExportItems(gt, warnings = []) {
       gengaFlushPendingDrawingEncodes();
       const layers = (gt && gt.layers) || [];
       const tags = gengaLayerTags(gt), artIndex = gengaArtGroupIndex(gt);
-      const sheetLabels = gengaSheetRowLabels(gt, tags, artIndex), artMembers = new Map();
-      layers.forEach(function(l) {
-        const owner = artIndex.get(String(l.id));
-        if (!owner) return;
-        if (!artMembers.has(owner.id)) artMembers.set(owner.id, []);
-        artMembers.get(owner.id).push(l);
-      });
-      const items = [];
-      const warnings = [];
-      const celGroups = [];
-      const gidIndex = {};
-      layers.forEach(function(l) {
-        if (!gengaLayerIsCel(l)) return;
-        if (artIndex.has(l.id)) return;
-        const gid = l.cellGroupId || ('__solo__' + l.id);
-        if (gidIndex[gid] === undefined) { gidIndex[gid] = celGroups.length; celGroups.push({ members: [] }); }
-        celGroups[gidIndex[gid]].members.push(l);
-      });
-      celGroups.forEach(function(grp) {
-        const rep = grp.members.find(function(m) { return tags[m.id]; });
-        const label = rep ? tags[rep.id] : null;
-        if (!label) {
-          if (!grp.members.every(function(m) { return m.instrManual; })) warnings.push(t('msg.genga.export.skipUntagged', grp.members.map(function(m) { return m.name; }).join('/')));
-          return;
+      const artMembers = new Map(), celGroups = new Map();
+      for (const layer of layers) {
+        const owner = artIndex.get(String(layer.id));
+        if (owner) {
+          if (!artMembers.has(owner.id)) artMembers.set(owner.id, []);
+          artMembers.get(owner.id).push(layer);
+        } else if (gengaLayerIsCel(layer)) {
+          const gid = layer.cellGroupId || ('__solo__' + layer.id);
+          if (!celGroups.has(gid)) celGroups.set(gid, []);
+          celGroups.get(gid).push(layer);
         }
-        const stackMembers = grp.members.slice().reverse();
-        const visibleAll = stackMembers.filter(function(m) { return gengaLayerEffVisible(m, gt); });
-        if (!visibleAll.length) return;
-        gengaAppendBatchExposureItems(items, rep, visibleAll, { label });
-      });
-      const bgBottomUp = layers.slice().reverse().filter(function(l) { return l.role === 'bgbook'; });
-      bgBottomUp.forEach(function(l) {
-        const allMembers = (artMembers.get(l.id) || [l]).slice().reverse();
-        const visible = allMembers.filter(function(m) { return gengaLayerEffVisible(m, gt); });
-        const label = sheetLabels.byId[l.id];
-        if (!label || !visible.length) return;
-        gengaAppendBatchExposureItems(items, l, visible, { label, identityPrefix: l.id, plate: true });
-      });
-      return { items: items, warnings: warnings };
+      }
+      const visibleStack = members => members.slice().reverse().filter(m => gengaLayerEffVisible(m, gt));
+      for (const members of celGroups.values()) {
+        const rep = members.find(m => tags[m.id]);
+        if (!rep) {
+          if (!members.every(m => m.instrManual)) warnings.push(t('msg.genga.export.skipUntagged', members.map(m => m.name).join('/')));
+          continue;
+        }
+        const visible = visibleStack(members);
+        if (visible.length) yield* gengaBatchExposureItems(rep, visible, { label: tags[rep.id] });
+      }
+      let sheetLabels;
+      for (let i = layers.length - 1; i >= 0; i--) {
+        const layer = layers[i];
+        if (layer.role !== 'bgbook') continue;
+        sheetLabels ??= gengaSheetRowLabels(gt, tags, artIndex);
+        const label = sheetLabels.byId[layer.id];
+        if (!label) continue;
+        const visible = visibleStack(artMembers.get(layer.id) || [layer]);
+        if (visible.length) yield* gengaBatchExposureItems(layer, visible, { label, identityPrefix: layer.id, plate: true });
+      }
     }
 
     function gengaBatchExportPlan(gt, padding) {
-      const built = gengaBatchExportItems(gt);
       const used = new Map();
-      const collisions = [];
-      const plan = [];
-      built.items.forEach(function(it) {
+      const collisions = [], warnings = [], plan = [];
+      for (const it of gengaBatchExportItems(gt, warnings)) {
         let num = it.numberRaw;
         if (padding > 0 && /^\d+$/.test(num)) num = num.padStart(padding, '0');
         const base = it.label + (it.plate ? '__' : '') + num + (it.revisionSuffix ? '_' + it.revisionSuffix : '');
         let name = base;
         const ex = used.get(base.toLowerCase());
         if (ex === undefined) { used.set(base.toLowerCase(), it.identity); }
-        else if (ex === it.identity) { return; }
+        else if (ex === it.identity) continue;
         else {
           let n = 2, cand = base + '-' + n;
           while (used.has(cand.toLowerCase()) && used.get(cand.toLowerCase()) !== it.identity) { n += 1; cand = base + '-' + n; }
-          if (used.get(cand.toLowerCase()) === it.identity) return;
+          if (used.get(cand.toLowerCase()) === it.identity) continue;
           used.set(cand.toLowerCase(), it.identity);
           name = cand;
           collisions.push(base + '→' + cand);
@@ -113624,8 +113608,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           members: it.members,
           revisionKey: it.revisionKey || ''
         });
-      });
-      const warnings = built.warnings.slice();
+      }
       if (collisions.length) warnings.push(t('msg.genga.export.renamed', collisions.slice(0, 5).join(' / '), collisions.length > 5));
       return { plan: plan, warnings: warnings };
     }
@@ -115384,12 +115367,19 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       if (!gt) throw new Error(t('msg.genga.noProject'));
       const pw = Math.max(1, Math.round(gt.paper.w)), ph = Math.max(1, Math.round(gt.paper.h));
       const built = gengaBatchExportPlan(gt, opts.padding);
-      const retryKeys = opts.retryItems ? new Set(opts.retryItems.map(gengaBatchRetryKey)) : null;
-      const plan = retryKeys ? built.plan.filter(function(it) { return retryKeys.has(gengaBatchRetryKey(gengaBatchRetryItem(it))); }) : built.plan;
-      const kept = new Set(plan.map(function(it) { return gengaBatchRetryKey(gengaBatchRetryItem(it)); }));
-      const goneNames = retryKeys ? opts.retryItems.filter(function(r) { return !kept.has(gengaBatchRetryKey(r)); }).map(function(r) { return r.name; }) : [];
+      let plan = built.plan, goneNames = [];
+      if (opts.retryItems) {
+        const missing = new Set(opts.retryItems.map(gengaBatchRetryKey));
+        plan = [];
+        for (const item of built.plan) {
+          if (!missing.size) break;
+          const key = gengaBatchRetryKey(gengaBatchRetryItem(item));
+          if (missing.delete(key)) plan.push(item);
+        }
+        goneNames = opts.retryItems.filter(it => missing.has(gengaBatchRetryKey(it))).map(it => it.name);
+      }
       const sheetWanted = opts.includeSheet !== false, cameraWanted = opts.includeCameraImage !== false;
-      if (!plan.length && !retryKeys && !(opts.allowEmptyCels && (sheetWanted || cameraWanted))) throw new Error(t('msg.genga.export.noTargets'));
+      if (!plan.length && !opts.retryItems && !(opts.allowEmptyCels && (sheetWanted || cameraWanted))) throw new Error(t('msg.genga.export.noTargets'));
       const pre = await gengaBatchPreloadPlan(plan, gt, opts.includePaper, images, canceled);
       const { names: previousImageNames, complete: previousImageListComplete } = await gengaBatchFolderImages(dirHandle);
       assertProjectIoOwner(owner);
@@ -115407,7 +115397,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
             warnings: preWarnings,
             pending: { sheet: sheetWanted, camera: cameraWanted },
             sheetName: '',
-            cameraImageName: '',
             cameraNames: [],
             canceled: true
           };
@@ -115429,7 +115418,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const cels = await writeGengaBatchCels(ctx, plan, images, ext);
       assertProjectIoOwner(owner);
       const sheet = sheetWanted && !canceled() ? await writeGengaBatchSheet(ctx) : { sheetName: '', sheetImageNames: [], done: false };
-      const instr = cameraWanted ? await writeGengaBatchInstr(ctx, plan.length) : { cameraImageName: '', cameraNames: [], done: false };
+      const instr = cameraWanted ? await writeGengaBatchInstr(ctx, plan.length) : { cameraNames: [], done: false };
       const planFiles = new Set(built.plan.map(function(it) { return it.name + '.' + ext; }));
       const sheetPng = new RegExp('^' + gengaSheetEscapeRegExp(gengaSheetJsonFileName(project).replace(/^sheet_/, '').replace(/\.json$/i, '')) + '(_\\d+)?\\.png$');
       const ours = function(n) { return planFiles.has(n) || (sheetWanted ? sheet.sheetImageNames.includes(n) : sheetPng.test(n)); };
@@ -115444,8 +115433,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         warnings: preWarnings.concat(built.warnings),
         pending: { sheet: sheetWanted && !sheet.done, camera: cameraWanted && !instr.done },
         sheetName: sheet.sheetName,
-        sheetImageNames: sheet.sheetImageNames,
-        cameraImageName: instr.cameraImageName,
         cameraNames: instr.cameraNames,
         canceled: canceled()
       };
@@ -115531,11 +115518,10 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       const cameraFailedBefore = failures.length;
       const autoInstrWanted = opts.autoInstr !== false;
       const out = gengaBatchInstrOutput(ctx);
-      let cameraImageName = '';
-      if (autoInstrWanted && !canceled()) cameraImageName = await writeGengaBatchCameraInstr(ctx, out, total);
+      if (autoInstrWanted && !canceled()) await writeGengaBatchCameraInstr(ctx, out, total);
       if (autoInstrWanted && !canceled()) await writeGengaBatchFxInstr(ctx, out);
       if (opts.manualInstr !== false && !canceled()) await writeGengaBatchManualInstr(ctx, out);
-      return { cameraImageName: cameraImageName, cameraNames: out.names, done: failures.length === cameraFailedBefore && !canceled() };
+      return { cameraNames: out.names, done: failures.length === cameraFailedBefore && !canceled() };
     }
     function gengaBatchInstrOutput(ctx) {
       const dirHandle = ctx.dirHandle, owner = ctx.owner, project = ctx.project;
@@ -115587,9 +115573,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       } catch (e) {
         assertProjectIoOwner(owner);
         failures.push((cameraImageName || '_camera') + '（' + (e && e.message ? e.message : e) + '）');
-        cameraImageName = '';
       }
-      return cameraImageName;
     }
     async function writeGengaBatchFxInstr(ctx, out) {
       const owner = ctx.owner, canceled = ctx.canceled, onStatus = ctx.onStatus, failures = ctx.failures;
@@ -115870,7 +115854,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         return { project, name: gengaOutputCutName(session, gt), stage: { includeSheet: timesheetFpsSupported(gt) } };
       });
       if (!folder) { await gengaExportSheetJsonOnly(onStatus, jobs[0].project, owner, null, shouldCancel); return; }
-      if (jobs.length === 1 && !gengaBatchExportPlan(jobs[0].project.gengaTimeline, options.padding).plan.length) { onStatus(t('msg.genga.export.noTargets')); return; }
+      if (jobs.length === 1 && gengaBatchExportItems(jobs[0].project.gengaTimeline).next().done) { onStatus(t('msg.genga.export.noTargets')); return; }
       const existing = function(name, handle) {
         return jobs.length === 1 && ((handle.kind === 'file' && /\.(png|jpe?g)$|^sheet_.*\.json$/i.test(name)) ||
           (handle.kind === 'directory' && name === '_camera'));
