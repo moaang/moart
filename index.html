@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver4088</title>
+  <title>MoArt ver4089</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -139938,7 +139938,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         onCancel: function() { finish(false); }
       });
     }
-    function gengaDougaGroupLead(layer, e) { return gengaDougaGroupMembers(layer, e)?.[0] || { layer, e }; }
     function gengaDougaMemberArt(member) {
       const drawing = gengaExposureDrawing(member.layer, member.e);
       return gengaDrawingHasArt(drawing) ? drawing : null;
@@ -147048,11 +147047,6 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     function setGengaViewFlipX(on) { setViewFlag('previewViewFlipX', on, gengaViewChanged); }
     function gengaViewChanged() {
       state.genga.pointerCanvasRect = null;
-      drawGengaPreview();
-      updateGengaZoomLabel();
-    }
-    function gengaSetZoom(z) {
-      state.genga.zoom = gengaClampZoom(z);
       drawGengaPreview();
       updateGengaZoomLabel();
     }
@@ -157695,6 +157689,1756 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
     bindAppUpdateBar();
     bindPhoneTabBar();
 
+  </script>
+
+  <script id="moart-agent">
+    // ## SECTION: AI operations
+
+    (function() {
+      'use strict';
+      const stable = Symbol('stable');
+      const gtOf = () => state.project && state.project.gengaTimeline;
+      const need = (cond, msg) => { if (!cond) throw new Error(msg); };
+      const genga = () => { need(state.project && state.project.kind === 'genga' && gtOf(), 'not a genga project'); return gtOf(); };
+      const conte = () => { need(state.project && state.project.kind !== 'genga', 'not a conte project'); return state.project; };
+      const layerOf = id => { const L = (genga().layers || []).find(l => String(l.id) === String(id)); need(L, 'no layer ' + id); return L; };
+      const expOf = (L, id) => { const e = (L.exposures || []).find(x => String(x.id) === String(id)); need(e, 'no exposure ' + id); return e; };
+      const entryOf = id => { const e = gengaDialogueFind(state.project, id); need(e, 'no dialogue ' + id); return e; };
+      const clipOf = id => { const c = (genga().audioClips || []).find(x => String(x.id) === String(id)); need(c, 'no audio clip ' + id); return c; };
+      const unlocked = L => need(!gengaLayerEffLocked(L), 'layer locked ' + L.id);
+      const timingUnlocked = L => {
+        unlocked(L);
+        need(!gengaTimingLocked(L),'연동된 레이어가 잠겨 있습니다.');
+      };
+      const bodyOf = (L, a) => { if (!a.bodyLayerId) return ''; const B = layerOf(a.bodyLayerId); need(B !== L, 'body layer is the mouth layer'); return String(B.id); };
+      const int = (v, name, min) => { const n = Math.round(Number(v)); need(Number.isFinite(n) && n >= (min == null ? 1 : min), 'bad ' + name); return n; };
+      const short = (s, n) => { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n) + '…' : s; };
+
+      const deliver = (blob, name) => {
+        const a = document.createElement('a'), url = URL.createObjectURL(blob);
+        a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        return { file: name, bytes: blob.size };
+      };
+      const base = () => String(state.project.title || state.project.projectId || 'project').replace(/[\\/:*?"<>|]+/g, '_');
+      const fakePanel = (kind, o) => {
+        const panel = document.createElement('div');
+        const field = (type, key, value, checked) => {
+          const el = document.createElement('input');
+          el.type = type;
+          if (key) el.setAttribute('data-export-' + key, '');
+          el.value = value;
+          el.checked = checked;
+          panel.appendChild(el);
+        };
+        if (kind === 'image') field('radio', '', o.format || 'png', true);
+        field('text', 'name', base(), false);
+        field('checkbox', 'paper', 'on', !!o.paper);
+        field('checkbox', 'alpha', 'on', o.alpha !== false);
+        return panel;
+      };
+      async function sessionExport(kind, o) {
+        if (o.frame != null) state.genga.frame = int(o.frame, 'frame');
+        const session = exportCaptureSession('genga');
+        try {
+          const plan = exportBuildPlan(session, fakePanel(kind, o), kind, o.timelineIds);
+          need(plan && !plan.error, 'export plan ' + (plan && plan.error || 'failed'));
+          const out = await exportPrepareResult(session, plan, () => true);
+          return deliver(out.blob, plan.filename || (base() + '.' + kind));
+        } finally {
+          if (session.tvppPool) tvppWorkerPoolClose(session.tvppPool);
+          gengaSaveLeaseRelease(session.refs);
+        }
+      }
+
+      async function pollUntil(read, ready) {
+        let v = read();
+        for (let i = 1; i < 100 && !ready(v); i++) {
+          await new Promise(r => setTimeout(r, 100));
+          v = read();
+        }
+        return v;
+      }
+      const decoded = img => !!(img && (img.width || img.naturalWidth));
+      const settled = v => v !== 'pending';
+      async function silTarget(a) {
+        const gt = genga(), L = layerOf(a.layerId), f = int(a.frame, 'frame', 0), e = gengaResolveExposure(L, f);
+        need(e, 'no exposure at frame ' + f);
+        const dr = gengaExposureDrawing(L, e), pw = gt.paper.w, ph = gt.paper.h;
+        need(gengaDrawingHasArt(dr), 'no drawing at frame ' + f);
+        const img = await pollUntil(() => gengaDrawingImageSource(dr, pw, ph), decoded);
+        need(decoded(img), 'drawing not decoded');
+        return { layer: L, e, dr, img, f, pw, ph, check:a[stable] };
+      }
+      const currentSilFixes = s => gengaCelSilFixes(layerOf(s.layer.id), expOf(layerOf(s.layer.id), s.e.id)) || [];
+      function silCommit(s, edit) {
+        s.check?.();
+        const now = layerOf(s.layer.id);
+        unlocked(now);
+        need(gengaResolveExposure(now, s.f)?.id === s.e.id, 'frame ' + s.f + ' changed while the drawing decoded');
+        gengaSilEditCommand(s, 'シルエット診断修正', edit);
+      }
+      function silParts({ mask, W, H }) {
+        return gengaDougaComponents(mask, W, H, true).comps.sort((p, q) => q.area - p.area);
+      }
+
+      async function lipsyncAlign(a) {
+        const ids = (a.entries || genga().dialogue.entries.map(e => e.id));
+        const al = { applied: [], spread: [], manual: [], mismatch: [], notPlaced: [], noAudio: [] };
+        const wait = async () => {
+          for (let k = 0; k < 20; k++) {
+            const s = gengaDialogueAlignState(gtOf());
+            if (!s) return null;
+            if (s.lv && s.lv.pending) { await s.lv.pending; continue; }
+            return s;
+          }
+          return gengaDialogueAlignState(gtOf());
+        };
+        for (const id of ids) {
+          const e = entryOf(id);
+          if (!gengaDialogueChars(e.text).length) continue;
+          need(!state.genga.dlgAlign,'열려 있는 정렬을 마쳐 주세요.');
+          gengaDialogueBeginAlign(id);
+          need(state.genga.dlgAlign, 'align mode did not start ' + id);
+          if (!state.genga.dlgAlign.clipId) { al.noAudio.push(id); gengaDialogueEndAlign(true); continue; }
+          if (!state.genga.dlgAlign.auto) {
+            if (!a.force) { al.manual.push(id); gengaDialogueEndAlign(true); continue; }
+            state.genga.dlgAlign.auto = true;
+          }
+          const owner=state.genga.dlgAlign;
+          need(owner.id===id,'정렬 대상이 다릅니다.');
+          let s;
+          try {
+            s=await wait();
+            a[stable]?.();
+            need(state.genga.dlgAlign===owner,'정렬 대상이 변경됐습니다.');
+          } catch(error) {
+            if (state.genga.dlgAlign===owner) gengaDialogueEndAlign(true);
+            throw error;
+          }
+          if (s && s.auto && s.draft.glyphs) { gengaDialogueCommitAlign(); al.applied.push(id); if (s.plan.spread) al.spread.push({ id, runs: s.plan.runs.length, phrases: (s.plan.merged || s.s.heads).length }); continue; }
+          const why = s ? (s.plan.error || s.draft.error || 'notAuto') : 'gone';
+          if (why === 'mismatch') al.mismatch.push({ id, runs: s.plan.runs.length, phrases: s.s.heads.length });
+          else al.notPlaced.push({ id, why });
+          gengaDialogueEndAlign(true);
+        }
+        return al;
+      }
+      function lipsyncBake(a) {
+        const ids = (a.entries || genga().dialogue.entries.map(e => e.id));
+        const bk = { baked: [], noPair: [], locked: [], noSection: [], error: [] };
+        for (const id of ids) {
+          const e = entryOf(id), settings = gengaLipsyncSettings(gtOf());
+          if (!gengaLipsyncTextTrack(e, settings)) continue;
+          const pair = gengaLipsyncMouthLayer(gtOf(), e);
+          if (!pair) { bk.noPair.push(id); continue; }
+          if (gengaLayerEffLocked(pair.layer)) { bk.locked.push(id); continue; }
+          const targets = gengaLipsyncSectionsWithSpans(gtOf(), pair.layer).filter(x => x.sp.end >= e.from && x.sp.start <= e.to);
+          if (!targets.length) { bk.noSection.push(id); continue; }
+          const bad = targets.map(x => gengaLipsyncBakePlan(gtOf(), pair.layer, x.sec, x.sp, settings, pair.explicit ? null : e)).find(p => p.error);
+          if (bad) { bk.error.push({ id, why: bad.error, frame: bad.frame, shape: bad.shape }); continue; }
+          gengaLipsyncBake(id);
+          bk.baked.push(id);
+        }
+        return bk;
+      }
+      async function lipsyncCheck(a, withRows) {
+        const ids = (a.entries || genga().dialogue.entries.map(e => e.id)), settings = gengaLipsyncSettings(gtOf()), out = [];
+        const sh = v => v == null ? ' ' : v === 'closed' ? '.' : v === 'open' ? 'A' : v === 'mid' ? 'm' : 'o';
+        for (const id of ids) {
+          const e = entryOf(id);
+          let k = gengaLipsyncCheck(gtOf(), e, settings);
+          if (k.rows && k.rows.voicePending) { await k.rows.voicePending; k = gengaLipsyncCheck(gtOf(), e, settings); }
+          const items = (k.items || []).map(it => it.kind);
+          const row = { id, text: short(e.text, 30), items };
+          if (withRows) {
+            const clip = gengaDialogueAlignClips(gtOf(), e)[0];
+            let lv = clip && gengaDialogueAlignLevel(gtOf(), clip);
+            if (lv && lv.pending) { await lv.pending; lv = gengaDialogueAlignLevel(gtOf(), clip); }
+            const at = gengaDialogueCharOffsets(e).map(v => Math.round(e.from + v)), chars = gengaDialogueChars(e.text), rows = [];
+            for (let f = e.from; f <= e.to; f++) {
+              const i = f - e.from, d = lv && lv.level ? lv.level(f) : null, gi = at.indexOf(f), R = k.rows;
+              rows.push([f, d == null ? '' : Math.round(d), gi >= 0 ? chars[gi] : '', R && R.want ? sh(R.want[i]) : '', R && R.actual ? sh(R.actual[i]) : ''].join(' '));
+            }
+            Object.assign(row, { text: e.text, from: e.from, to: e.to, rows });
+          }
+          out.push(row);
+        }
+        return out;
+      }
+
+      function drawingTarget(a) {
+        const gt = genga(), layer = layerOf(a.layerId), frame = gengaCurrentFrame();
+        need(String(state.genga.selectedLayerId) === String(layer.id) && a.frame === gengaFrameNumber(gt,frame),
+          '화면의 선택 레이어와 표시 프레임을 확인하세요.');
+        need(gengaTransformLayerEditable(layer) && !gengaLayerIsInstr(layer), '일반 편집 레이어가 필요합니다.');
+        const exp = gengaExposureAt(layer,frame);
+        need(exp && gengaEnsureDrawingReady(layer,frame), '선택한 셀을 먼저 열어 주세요.');
+        return {layer,frame,paper:gt.paper};
+      }
+
+      const round2 = v => Math.round(v*100)/100;
+      const MODEL_VIEW = ['fit','lens','yaw','pitch','roll','zoom','x','y','edges','cull'];
+      const modelOf = id => { const item=model3dItems().find(m=>m.id===id); need(item,'3D 모델 ID를 확인하세요.'); return item; };
+      const modelLayer = id => { const link=model3dLayerLink(state.project,id); need(link,'3D 레이어를 지정하세요.'); return link; };
+      const unlockedModel = id => state.project.kind==='genga' ? unlocked(layerOf(id)) : need(!findConteLayerById(state.project,id).layer.locked,'잠긴 레이어입니다.');
+      function checkModelView(a) {
+        const within=(k,lo,hi)=>need(a[k]==null||Number.isFinite(a[k])&&a[k]>=lo&&a[k]<=hi,k+' 범위는 '+lo+'~'+hi+'입니다.');
+        within('lens',8,200); within('yaw',-360,360); within('pitch',-89,89); within('roll',-180,180); within('zoom',0.02,50); within('x',-1e5,1e5); within('y',-1e5,1e5);
+        need([a.fit,a.edges,a.cull].every(v=>v==null||typeof v==='boolean'),'켜기·끄기 값을 확인하세요.');
+        need(!model3dLive,'열려 있는 3D 시점 조정을 먼저 마치세요.');
+      }
+      function aimModel(entry,from,a) {
+        const f=model3dFrame(state.project), aspect=f.w/f.h, view=normalizeModel3dView(from)||model3dDefaultView(entry);
+        const rig=model3dCameraRig(entry.lib.THREE,view,aspect,entry.radius);
+        if(a.fit) {
+          const mm=rig.lens();
+          Object.assign(view,model3dDefaultView(entry),{edges:view.edges,cull:view.cull});
+          rig.setLens(mm);
+        }
+        if(a.lens!=null) rig.setLens(a.lens);
+        if([a.yaw,a.pitch,a.roll].some(v=>v!=null)) {
+          const {Vector3,Quaternion,Euler}=entry.lib.THREE, rad=Math.PI/180;
+          const turn=()=>new Quaternion().setFromEuler(new Euler(view.pitch*rad,view.yaw*rad,view.roll*rad,'YXZ'));
+          const pivot=new Vector3(...view.pivot), arm=new Vector3(...view.pos).sub(pivot).applyQuaternion(turn().invert());
+          for(const k of ['yaw','pitch','roll']) if(a[k]!=null) view[k]=a[k];
+          view.pos=pivot.add(arm.applyQuaternion(turn())).toArray();
+        }
+        if(a.zoom!=null) rig.push(1/a.zoom);
+        if(a.x!=null||a.y!=null) {
+          const m=rig.measure();
+          need(m,'기준점이 카메라 뒤에 있습니다. fit으로 되돌리세요.');
+          rig.truck(a.x==null?0:((a.x-f.x)/f.w-m.u)*aspect,a.y==null?0:(a.y-f.y)/f.h-m.v);
+        }
+        if(a.edges!=null) view.edges=a.edges;
+        if(a.cull!=null) view.cull=a.cull;
+        return {view,read() {
+          const m=rig.measure();
+          return {lens:round2(rig.lens()),yaw:round2(perspGuideWrap(view.yaw)),pitch:round2(view.pitch),roll:round2(view.roll),
+            pivot:m&&[round2(m.u*f.w+f.x),round2(m.v*f.h+f.y)],edges:view.edges,cull:view.cull};
+        }};
+      }
+      async function placeModel(item,a) {
+        const project=state.project, entry=await model3dReady(item);
+        need(state.project===project,'작품이 바뀌었습니다.');
+        a[stable]?.();
+        const aim=aimModel(entry,model3dKnownView(project,item.id),a);
+        const layerId=model3dBake(entry,normalizeModel3dView(aim.view),(view,canvas,frame)=>
+          (project.kind==='genga'?gengaAddModel3dLayer:conteAddModel3dLayer)(item,view,canvas,frame));
+        return {layerId:String(layerId),model:item.id,...aim.read()};
+      }
+
+      const checkColor = color => need(typeof color==='string'&&/^#[0-9a-f]{6}$/i.test(color),'색상은 #RRGGBB입니다.');
+
+      function strokePoints(points,{at=[0,0],scale=1}) {
+        need(Array.isArray(points)&&points.length&&points.length<=256&&Array.isArray(at)&&at.length===2&&
+          at.every(Number.isFinite)&&Number.isFinite(scale)&&scale>0,'획의 기준점과 배율을 확인하세요.');
+        if(scale===1&&at[0]===0&&at[1]===0&&points.every(p=>Array.isArray(p)&&p.length<=3)) return points;
+        const out=[];
+        const add=(x,y,p=1)=>{
+          need(out.length<256,'곡선 전개 후 한 획은 최대 256점입니다.');
+          out.push([at[0]+x*scale,at[1]+y*scale,p]);
+        };
+        let x,y;
+        for(const row of points) {
+          need(Array.isArray(row)&&row.every(Number.isFinite),'펜 좌표를 확인하세요.');
+          const [a,b,c,d,e,f]=row;
+          if(row.length===2||row.length===3) {
+            add(a,b,c);
+            x=a;y=b;
+          } else if(row.length===5) {
+            need(c>0&&Math.abs(e-d)<=360&&e!==d,'원호의 반지름과 각도를 확인하세요.');
+            const n=Math.ceil(Math.abs(e-d)/7.5);
+            for(let i=0;i<=n;i++) {
+              const angle=(d+(e-d)*i/n)*Math.PI/180;
+              x=a+c*Math.cos(angle);y=b+c*Math.sin(angle);
+              add(x,y);
+            }
+          } else {
+            need(row.length===6&&out.length,'시작점 뒤에 베지어 제어점 두 개와 끝점을 지정하세요.');
+            for(let i=1;i<=24;i++) {
+              const t=i/24,u=1-t;
+              add(u**3*x+3*u*u*t*a+3*u*t*t*c+t**3*e,u**3*y+3*u*u*t*b+3*u*t*t*d+t**3*f);
+            }
+            x=e;y=f;
+          }
+        }
+        return out;
+      }
+
+      function draw(target,items) {
+        const {layer,frame,paper} = drawingTarget(target);
+        need(!state.genga.sel && !state.genga.transformBox, '기존 선택이나 변형을 먼저 마쳐 주세요.');
+        need(Array.isArray(items) && items.length && items.length<=128, '한 묶음에 1~128획을 지정하세요.');
+        let points = 0;
+        const strokes = items.map(a=>{
+          need(a && Object.keys(a).every(k=>['points','color','size'].includes(k)), '획 인자를 확인하세요.');
+          const size = a.size ?? 3, color = a.color ?? '#111111';
+          need(Number.isFinite(size) && size >= 0.5 && size <= 256 && /^#[0-9a-f]{6}$/i.test(color), '굵기와 색상을 확인하세요.');
+          const pts = strokePoints(a.points,target).map(point => {
+            need(Array.isArray(point) && [2,3].includes(point.length) && point.every(Number.isFinite), '잘못된 점입니다.');
+            const [x,y,p=1] = point;
+            need(x>=0 && x<paper.w && y>=0 && y<paper.h && p>=0 && p<=1, '용지 범위와 필압을 확인하세요.');
+            return {x,y,p,w:size*p/2};
+          });
+          need(pts.some(q=>q.p>0), '필압이 모두 0입니다.');
+          points += pts.length;
+          need(points<=4096,'한 묶음에 최대 4096점입니다.');
+          return {pts,color,roundBatch:1};
+        });
+        const before = top();
+        if (gengaLayerDrawsVector(layer)) {
+          if (strokes.length===1) gengaCommitVectorStroke(layer.id,frame,strokes[0]);
+          else {
+            const old = gengaDrawingStrokes(gengaExposureDrawing(layer,gengaExposureAt(layer,frame))) || [];
+            const added = gengaNormVectorStrokes(strokes);
+            need(added?.length===strokes.length,'벡터 획을 확인하세요.');
+            gengaCommitDrawing(layer.id,frame,{w:paper.w,h:paper.h,strokes:old.concat(added)},'原画描画');
+          }
+        } else {
+          const work = gengaPlainDrawingCanvasFor(layer,frame,true);
+          if (gengaDrawingHasArt(work.drawing) && !work.hasContent) {
+            paintReleaseCanvas(work.cv);
+            throw new Error('원래 그림을 읽지 못했습니다.');
+          }
+          gengaDrawVectorStrokes(work.ctx,strokes);
+          gengaCommitCanvas(layer.id,frame,work.cv,'原画描画');
+        }
+        need(top() !== before,'선이 적용되지 않았습니다.');
+        return target.op==='draw.stroke'?{points}:{points,strokes:strokes.length};
+      }
+
+      function keyFrame(frame) {
+        need(Number.isSafeInteger(frame)&&frame>=1&&frame<=genga().totalFrames,'타임라인 범위를 확인하세요.');
+        return frame;
+      }
+      function trackKeys(a,write=false) {
+        let keys;
+        if (a.track==='camera') {
+          need(a.layerId==null,'카메라는 레이어를 지정하지 않습니다.');
+          keys=gengaCamKeyframes(genga());
+        } else {
+          const L=layerOf(a.layerId);
+          need(!gengaLayerIsFixedRow(L)&&GENGA_FX_TRACKS.some(t=>t.key===a.track),'FX 트랙을 확인하세요.');
+          if (write) unlocked(L);
+          keys=L.fx?.[a.track]||[];
+        }
+        if (write) need(keys.some(k=>k.frame===a.frame),'해당 키가 없습니다.');
+        return keys;
+      }
+
+      const validLayerIds = ids => Array.isArray(ids)&&ids.length>0&&ids.length<=26&&
+        ids.every(id=>typeof id==='string'&&id)&&new Set(ids).size===ids.length;
+
+      const OPS = {
+        'layers.move'(a) {
+          const gt=genga(),{layerIds,dx=0,dy=0}=a,{w,h}=gt.paper,frame=gengaCurrentFrame();
+          need(validLayerIds(layerIds)&&a.frame===gengaFrameNumber(gt,frame)&&[dx,dy].every(Number.isSafeInteger)&&
+            (dx||dy)&&!state.genga.sel&&!state.genga.transformBox,'레이어·표시 프레임·정수 이동량과 선택 상태를 확인하세요.');
+          const targets=layerIds.map(id=>{
+            const layer=layerOf(id),exp=gengaExposureAt(layer,frame);
+            need(exp&&gengaTransformLayerEditable(layer)&&gengaLayerEffVisible(layer)&&!gengaLayerIsInstr(layer),
+              '편집 가능한 셀이 필요합니다. '+id);
+            const dr=gengaExposureDrawing(layer,exp);
+            need(gengaDrawingHasArt(dr)&&!dr.silFix&&!dr.fillModel&&gengaEnsureDrawingReady(layer,frame),
+              '일반 그림이 준비된 셀만 이동할 수 있습니다. '+id);
+            if(gengaLayerDrawsVector(layer)) return {layer,frame,dr};
+            let b=gengaDrawingSeedRect(dr,w,h);
+            if(b&&(b.x+dx<0||b.y+dy<0||b.x+b.w+dx>w||b.y+b.h+dy>h)) {
+              const wk=gengaPlainDrawingCanvasFor(layer,frame,true);
+              try { b=wk.hasContent&&gengaCanvasInkBounds(wk.cv,b); }
+              finally { paintReleaseCanvas(wk.cv); }
+            }
+            need(b&&b.x+dx>=0&&b.y+dy>=0&&b.x+b.w+dx<=w&&b.y+b.h+dy<=h,'이동 후 용지 범위를 확인하세요. '+id);
+            return {layer,frame,dr};
+          });
+          const bounds={x:0,y:0,w,h},quad=paintTransformRectQuad(bounds).map(([x,y])=>[x+dx,y+dy]);
+          const edits=[],raster=[],encodes=[];
+          for(const target of targets) {
+            const {layer,dr}=target;
+            if(!gengaLayerDrawsVector(layer)) { raster.push(target); continue; }
+            const src=gengaDrawingStrokes(dr);
+            need(src&&src.every(s=>s.pts.every(p=>{
+              const r=p.w??s.radius??0.5,x=p.x+dx,y=p.y+dy;
+              return x>=r&&y>=r&&x+r<=w&&y+r<=h;
+            })),'이동 후 벡터 획이 용지를 벗어납니다. '+layer.id);
+            const strokes=gengaSelTransformStrokes({bounds,quad},src);
+            need(strokes&&strokes.every((s,i)=>s!==src[i]),'벡터 획을 이동할 수 없습니다. '+layer.id);
+            edits.push({layerId:layer.id,drawing:{w,h,strokes}});
+          }
+          if(raster.length) {
+            const old=state.genga.transformBox;
+            try {
+              state.genga.transformBox={quad};
+              edits.push(...gengaBakeTransformTargets({bounds,auto:true},raster,encodes));
+              need(edits.length===targets.length&&edits.every(e=>e.drawing),'래스터 셀을 확인하세요.');
+            } catch(error) {
+              encodes.forEach(e=>paintReleaseCanvas(e.canvas));
+              throw error;
+            } finally { state.genga.transformBox=old; }
+          }
+          encodes.forEach(gengaStartDrawingEncode);
+          runCommand('原画移動',()=>{
+            for(const edit of edits) {
+              const layer=layerOf(edit.layerId);
+              gengaSetExposureDrawing(layer,gengaExposureAt(layer,frame),edit.drawing);
+              gengaNoteVectorStrokes(layer);
+            }
+          });
+          return {layerIds,frame:a.frame,dx,dy};
+        },
+        'conte.overlap'(a) {
+          conte();
+          need(!state.olDraft?.active,'진행 중인 겹침 편집을 먼저 마쳐 주세요.');
+          const find=()=>buildVideoTimelineCached(state.project).overlaps.find(o=>o.inCutId===a.id);
+          const ol=find();
+          need(ol&&[ol.inCutId,ol.outCutId].includes(a.cutId),'겹치는 두 컷의 ID를 확인하세요.');
+          if (ol.activeCutId!==a.cutId) toggleOlActiveCut(ol.inCutId,ol.outCutId);
+          return find();
+        },
+        'brush.settings'(a) {
+          need(!state.paint.editTool,'편집 도구를 먼저 해제하세요.');
+          const tool=paintBrushToolKey();
+          const names=['size','opacity','flow','stabilizer','pSize','pAlpha','pMin','taperIn','taperOut','taperBySpeed',
+            'tiltSizeMin','tiltSizeMax','tiltAlphaMin','tiltAlphaMax','tipSpacing','tipAngle','tipAntialias'];
+          if (a.color!==undefined) checkColor(a.color);
+          if (a.settings!==undefined||a.color!==undefined) {
+            const settings=a.settings===undefined?{}:a.settings;
+            need(a.name===tool&&settings&&typeof settings==='object'&&!Array.isArray(settings),
+              '조회한 도구 이름을 name에 지정하세요.');
+            const changes=Object.entries(settings);
+            need((changes.length||a.color)&&changes.every(([key,value])=>{
+              if(!names.includes(key)) return false;
+              const spec=PAINT_BRUSH_SETTING_SPEC[key];
+              return typeof value===typeof spec.def&&spec.parse(spec.ser(value))===value;
+            }),'브러시 설정의 항목·범위·단위를 확인하세요.');
+            if(a.color) setPaintBrushColor(a.color.toLowerCase(),{custom:true});
+            for(const [key,value] of changes) paintBrushSet(key,value);
+            updatePaintUI();
+          }
+          return {name:tool,color:activePaintColor(),settings:Object.fromEntries(names.map(key=>[key,paintBrushEnsure(key)]))};
+        },
+        'timeline.links'(a) {
+          const L=layerOf(a.id);
+          return {id:L.id,folderId:L.folderId,group:gengaCelGroupMembers(gtOf(),L.id).map(m=>m.id),
+            timing:gengaTimingMembers(L).map(m=>m.id)};
+        },
+        'timeline.select'(a) {
+          genga();
+          need(!state.genga.sel&&!state.genga.transformBox,'캔버스 선택을 먼저 마쳐 주세요.');
+          const {layerIds,cells}=a;
+          need((layerIds==null)!==(cells==null),'레이어 또는 셀 한 종류를 지정하세요.');
+          const check=id=>{
+            const L=layerOf(id);
+            need(!gengaLayerIsFixedRow(L)&&!gengaLayerIsFolder(L)&&!gengaLayerFolderOf(L)?.collapsed,'펼쳐진 작업 행을 지정하세요.');
+          };
+          if (cells!=null) {
+            need(Array.isArray(cells)&&cells.length&&cells.length<=256,'셀을 1~256개 지정하세요.');
+            const keys=cells.map(({layerId,expId})=>{
+              check(layerId);
+              need(typeof layerId==='string'&&typeof expId==='string'&&gengaCellRange({layerId,expId}),'셀 ID를 확인하세요.');
+              return {layerId,expId};
+            });
+            need(new Set(keys.map(k=>JSON.stringify(k))).size===keys.length,'중복 셀입니다.');
+            gengaSetCells(keys);
+            return {ranges:gengaSelectedRanges()};
+          }
+          need(validLayerIds(layerIds),'레이어 ID를 확인하세요.');
+          layerIds.forEach(check);
+          gengaSetCells([]);
+          const selected=gengaSelectedLayerIdSet();
+          selected.clear();
+          for (const id of layerIds.slice(0,-1)) selected.add(id);
+          selectGengaLayer(layerIds.at(-1),'toggle');
+          return {layerIds:[...gengaSelectedLayerIdSet()]};
+        },
+        'conte.group'(a) {
+          const p=conte(), group=p.dialogueGroups?.find(g=>g.id===a.id);
+          need(group?.block,'그룹 ID를 확인하세요.');
+          const b=group.block;
+          if (a.action==='set') {
+            const fields=[a.body,a.speaker,a.suffix].filter(v=>v!=null);
+            need(fields.length&&fields.every(v=>typeof v==='string'&&v.length<=4096),'수정할 원문 항목을 지정하세요.');
+            const speaker=a.speaker??b.speaker;
+            need(!dialogueSpeakerConflict(p,b,speaker),'연결된 음성의 화자가 다릅니다.');
+            runCommand('Edit complete dialogue',q=>{
+              applyDialogBlockEdit(q,b,a.body??b.body,speaker,(a.suffix??b.suffix??'').trim());
+              syncDialogueGroups(q,[group.id]);
+            },{skipMemo:true,skipSource:true});
+          } else need(a.action==='get','get 또는 set을 지정하세요.');
+          return {id:group.id,cutId:group.cutId,auto:!!group.autoDistribute,body:short(b.body,4096),
+            speaker:b.speaker,suffix:b.suffix,clipIds:dialogueGroupClips(p,group.id).map(c=>c.id)};
+        },
+        'conte.select'(a) {
+          const p=conte(),ids=a.layerIds,active=activeConteLayersForCut(p,a.id);
+          need(validLayerIds(ids)&&
+            ids.every(id=>active.some(x=>x.layer.id===id)),'해당 패널에 표시되는 레이어만 지정하세요.');
+          setSelectedConteLayers(ids,ids.at(-1));
+          state.conte.layerAnchorId=ids.at(-1);
+          applyConteLayerSelectionToTimeline(document.getElementById('timingDashboard'),a.id,false);
+          return {id:currentPicturePanelId(),layerIds:[...selectedConteLayerSet()]};
+        },
+        'history'(a) {
+          const read=()=>({undo:short(top()?.name,100),redo:short(state.redoStack?.at(-1)?.name,100)});
+          if (!a.action) return read();
+          need(!paintInputQueueState&&!paintTransformCanCancel(state.project.kind)&&!state.conte.memoPageCurvePending,'진행 중인 편집을 먼저 마치세요.');
+          need((a.action==='undo'&&undo())||(a.action==='redo'&&redo()),'해당 이력이 없습니다.');
+          return read();
+        },
+        'douga.view'(a) {
+          genga();
+          need([a.dougaFill,a.debug].every(v=>v==null||typeof v==='boolean')&&
+            (a.r==null||Number.isInteger(a.r)&&a.r>=0&&a.r<=80),'자동동화 표시와 진단 반경을 확인하세요.');
+          if(a.r!=null&&gengaSilRadiusPx()!==a.r) { setGengaSilRadiusPx(a.r); drawGengaPreview(); }
+          if(a.dougaFill!=null&&!!state.genga.dougaFill!==a.dougaFill) toggleGengaDougaFill();
+          if(a.debug!=null&&!!state.genga.silDebug!==a.debug) toggleGengaSilDebug();
+          return {dougaFill:!!state.genga.dougaFill,debug:!!state.genga.silDebug,r:gengaSilRadiusPx()};
+        },
+        'layer.group'(a) {
+          const gt=genga(),ids=a.layerIds;
+          need(validLayerIds(ids),'레이어 ID를 확인하세요.');
+          const layers=ids.map(layerOf);
+          layers.forEach(unlocked);
+          if(a.action==='folder') {
+            need(layers.every(l=>gengaCanGroupIntoFolder(l)&&gengaCelGroupMembers(gt,l.id).every(m=>ids.includes(m.id))),'그룹 전체와 폴더 소속을 확인하세요.');
+            addGengaLayerFolder(ids);
+            return {id:layerOf(ids[0]).folderId};
+          }
+          if(a.action==='art') {
+            need(typeof a.name==='string'&&a.name.trim()&&a.name.length<=32,'그룹 이름을 확인하세요.');
+            const plan=gengaArtGroupPlan(gt,ids,a.name,false);
+            need(plan.ok,plan.reason);
+            let result;
+            runCommand(t('menu.genga.artGroup'),p=>{result=gengaApplyArtGroupPlan(p.gengaTimeline,plan);});
+            need(result?.ok,'그룹 적용을 확인하세요.');
+            gengaAdoptLayer(result.parentId);
+            return {id:result.parentId};
+          }
+          need(ids.length===1,'기준 레이어 하나가 필요합니다.');
+          gengaCelGroupMembers(gt,ids[0]).forEach(unlocked);
+          if(a.action==='sub') {
+            need(gengaCanAddSubLayer(layers[0]),'서브 레이어를 추가할 수 없습니다.');
+            addGengaCelSubLayer(ids[0]);
+            return OPS['timeline.links']({id:state.genga.selectedLayerId});
+          }
+          if(a.action==='unfolder'&&layers[0].folderId) gengaRemoveFromFolder(ids[0]);
+          else if(a.action==='ungroup'&&layers[0].cellGroupId) ungroupGengaCelLayer(ids[0]);
+          else throw new Error('분리할 그룹을 확인하세요.');
+        },
+        'timeline.range'(a) {
+          const L=layerOf(a.layerId), start=keyFrame(a.start),end=keyFrame(a.end);
+          need(!gengaLayerIsFixedRow(L)&&!gengaLayerIsFolder(L)&&start<=end&&
+            !state.genga.sel&&!state.genga.transformBox,'일반 레이어의 편집 구간을 확인하세요.');
+          need(['select','delete','ripple','copy','cut','paste','insert'].includes(a.action),'구간 동작을 확인하세요.');
+          const range={layerId:L.id,start,end};
+          if(a.action!=='select'&&a.action!=='copy') timingUnlocked(L);
+          if(a.action==='paste'||a.action==='insert') {
+            const clip=state.genga.komaClipboard;
+            need(clip?.projectId===state.project.projectId&&clip.layerId===a.id&&clip.span===end-start+1,'복사 원본 레이어 ID와 구간 길이를 확인하세요.');
+            const src=layerOf(a.id);
+            need(gengaLayerDrawsVector(src)===gengaLayerDrawsVector(L)&&gengaLayerIsInstr(src)===gengaLayerIsInstr(L),'같은 종류의 레이어가 필요합니다.');
+            need(gengaPasteCells({...range,insert:a.action==='insert'}),'붙여넣을 수 없습니다.');
+          } else if(a.action==='copy'||a.action==='cut') {
+            need(gengaCopyOrCutCells(a.action==='cut',range),'복사할 셀이 없습니다.');
+          } else {
+            if(a.action!=='select') need(gengaHasExposureInRange(L,start,end),'삭제할 셀이 없습니다.');
+            gengaSetCellSel(L.id,start,end);
+            if(a.action!=='select') gengaDeleteSelectedCells(a.action==='ripple',cs=>cs.layerId===L.id&&cs.start===start&&cs.end===end);
+          }
+          return range;
+        },
+        'timeline.repeat'(a) {
+          const L=layerOf(a.layerId),frame=keyFrame(a.frame);
+          timingUnlocked(L);
+          const gap=gengaMidGapAt(L,frame),old=gengaRepeatAt(L,frame);
+          need(gap&&!gengaLayerIsFixedRow(L)&&typeof a.on==='boolean','빈 구간과 반복 여부를 확인하세요.');
+          if(a.on!==!!old) {
+            need(!a.on||gengaRepeatCycle(L,gap.start),'반복할 그림이 없습니다.');
+            need(gengaToggleRepeat(L.id,old?old.startFrame:gap.start,a.on),'반복을 변경할 수 없습니다.');
+          }
+          return {start:gap.start,on:!!gengaRepeatAt(layerOf(L.id),frame)};
+        },
+        'lipsync.release'(a) {
+          const L=layerOf(a.layerId); unlocked(L);
+          need(gengaReleaseSerifuSection(L.id,a.sectionId),'대사 구간을 확인하세요.');
+        },
+        'lipsync.timing'(a) {
+          const e=entryOf(a.id),n=gengaDialogueChars(e.text).length,len=e.to-e.from+1;
+          need(!state.genga.dlgAlign,'열려 있는 정렬을 마쳐 주세요.');
+          if(a.offsets!=null||a.clear){
+            need(a.clear?a.offsets==null:gengaDialogueManualCharsValid(a.offsets,n,len),'문자마다 0부터 시작하는 증가하는 상대 프레임을 지정하세요.');
+            runCommand('セリフ文字合わせ',p=>{
+              const hit=gengaDialogueFind(p,e.id);
+              if(a.clear) delete hit.chars;
+              else hit.chars=a.offsets.slice();
+            });
+          }
+          const hit=entryOf(a.id);
+          return {text:hit.text,from:hit.from,to:hit.to,manual:gengaDialogueManualCharsValid(hit.chars,n,len),offsets:gengaDialogueCharOffsets(hit)};
+        },
+        'conte.keys'(a) {
+          const p=conte(),{frame,action='list',track,layerId}=a,cam=track==='camera';
+          need(cam?layerId==null:track==='fx'&&layerId,'카메라 또는 FX 레이어를 지정하세요.');
+          need(Number.isInteger(frame)&&frame>=0,'콘티 절대 프레임을 확인하세요.');
+          const slot=cameraSlotAtFrame(p,frame);
+          need(slot?.cut&&slot.cut.id===a.id,'프레임과 소유 컷 ID를 확인하세요.');
+          const local=cameraLocalFrameForSlot(slot,frame);
+          const layerOfCut=q=>findConteLayerById(q,layerId)?.layer;
+          const current=cam?null:findConteLayerById(p,layerId);
+          if(!cam) need(current?.ownerCut.id===a.id&&(action==='list'||!current.layer.locked),'대상 레이어를 확인하세요.');
+          const keys=q=>cam?(q.camera?.keyframes||[]).filter(k=>k.cutId===a.id):(layerOfCut(q).effect?.keyframes||[]);
+          const sample=q=>cam?cameraTransformAtFrame(q,frame):conteFxAtFrame(layerOfCut(q),local);
+          const key=keys(p).find(k=>k.frame===local);
+          if(action!=='list') {
+            need(['set','delete','move','curve'].includes(action)&&(action==='set'||key),'키와 동작을 확인하세요.');
+            need(!document.getElementById('layerEffectWindow')?.matches(':modal'),'FX 편집을 마쳐 주세요.');
+            const patch={};
+            for(const k of cam?['x','y','scale','rotation']:['tx','ty','rot','scale','opacity','blur']) {
+              if(a[k]==null) continue;
+              need(Number.isFinite(a[k])&&Math.abs(a[k])<=100000,'키 수치를 확인하세요.');
+              patch[k]=a[k];
+            }
+            if(action==='set') need(Object.keys(patch).length&&(patch.scale==null||patch.scale>=.01)&&
+              (patch.opacity==null||patch.opacity>=0&&patch.opacity<=1)&&(patch.blur==null||patch.blur>=0&&patch.blur<=100),'효과 범위를 확인하세요.');
+            if(action==='curve') need(['linear','ease','easeIn','easeOut','hold','smooth'].includes(a.interp),'보간 방식을 확인하세요.');
+            if(action==='move') need(Number.isInteger(a.to)&&a.to>=slot.startFrame&&a.to<slot.endFrame&&
+              !keys(p).some(k=>k.frame===a.to-slot.startFrame),'같은 컷 안의 비어 있는 프레임이 필요합니다.');
+            const value=sample(p);
+            const edit=q=>{
+              if(action==='curve') setKeyInterp(keys(q).find(k=>k.frame===local),a.interp==='linear'?undefined:a.interp);
+              else if(cam) {
+                if(action==='set') upsertCameraKeyframeAtFrame(q,frame,{...value,...patch});
+                if(action==='delete') deleteCameraKeyframesByIds(q,new Set([key.id]));
+                if(action==='move') moveCameraKeyframes(q,[key.id],a.to);
+              } else {
+                const layer=layerOfCut(q);
+                layer.effect ||= normalizeConteFx(null);
+                const list=layer.effect.keyframes ||= [];
+                if(action==='set') fxKeyframeWrite(list,local,patch,()=>value);
+                if(action==='move') layer.effect.keyframes=fxKeyframeMove(list,local,a.to-slot.startFrame);
+                if(action==='delete') layer.effect.keyframes=fxKeyframeDelete(list,local);
+              }
+            };
+            if(cam) runCameraTimelineCommand({set:'Set camera keyframe',delete:'Delete camera keyframe',move:'Move camera keyframe',curve:'Camera key interpolation'}[action],edit);
+            else runCommand('レイヤーFX',edit);
+          }
+          const all=keys(conte());
+          return {value:sample(conte()),first:slot.startFrame,total:all.length,items:all.filter(k=>k.frame>=local).slice(0,100)
+            .map(k=>({...k,frame:k.frame+slot.startFrame}))};
+        },
+        'layer.settings'(a) {
+          const L=layerOf(a.id);
+          need(!gengaLayerIsFixedRow(L)&&!gengaLayerIsFolder(L),'일반 레이어를 선택하세요.');
+          const toggles={visible:toggleGengaLayerVisible,onion:toggleGengaLayerLightTable,alphaLock:toggleGengaLayerAlphaLock,
+            clip:id=>toggleGengaLayerClip([id]),fxEnabled:toggleGengaLayerFxEnabled};
+          const read=()=>{
+            const l=layerOf(a.id);
+            return {visible:l.visible!==false,onion:!!l.onion,alphaLock:!!l.alphaLock,clip:!!l.clip,fxEnabled:l.fxEnabled!==false,
+              opacity:l.opacity??1,vector:gengaLayerDrawsVector(l),index:genga().layers.indexOf(l)};
+          };
+          if (!a.action) return read();
+          unlocked(L);
+          if (a.action==='opacity') {
+            need(Number.isFinite(a.v)&&a.v>=0&&a.v<=1,'불투명도는 0~1입니다.');
+            setGengaLayerOpacity(L.id,a.v);
+          } else if (a.action==='up'||a.action==='down') {
+            need(gengaSelectedRowId()===L.id&&gengaSelectedLayerIdSet().size<=1,'이동할 한 레이어만 선택하세요.');
+            const old=read().index;
+            gengaMoveSelectedLayerStep(a.action==='up'?-1:1);
+            need(read().index!==old,'해당 위치로 이동할 수 없습니다.');
+          } else {
+            need(Object.hasOwn(toggles,a.action)&&typeof a.on==='boolean','레이어 속성·켜기를 확인하세요.');
+            if(read()[a.action]!==a.on) toggles[a.action](L.id);
+            need(read()[a.action]===a.on,'속성 변경을 확인하세요.');
+          }
+          return read();
+        },
+        'selection.lasso'(a) {
+          const {layer,frame,paper}=drawingTarget(a);
+          need(!state.genga.sel&&!state.genga.transformBox&&Array.isArray(a.pts)&&a.pts.length>=3&&a.pts.length<=256&&
+            a.pts.every(p=>Array.isArray(p)&&p.length===2&&p.every(Number.isFinite)&&p[0]>=0&&p[0]<paper.w&&p[1]>=0&&p[1]<paper.h),'새 올가미 영역을 확인하세요.');
+          const before=gengaSelSnapshot();
+          need(gengaLiftSelection(layer,frame,a.pts,'replace')&&state.genga.sel,'선택할 수 없습니다.');
+          gengaPushSelCommand('選択',before,gengaSelSnapshot());
+          drawGengaPreview();
+          return state.genga.sel.bounds;
+        },
+        'selection.invert'(a) {
+          const {layer,frame}=drawingTarget(a),sel=state.genga.sel;
+          need(sel&&sel.layerId===layer.id&&sel.frame===frame&&gengaSelIsPristine(sel)&&!paintInvertSelectionBlockedReason(),'선택 영역을 확인하세요.');
+          gengaInvertSelection();
+          return state.genga.sel?.bounds;
+        },
+        'conte.view'(a) {
+          conte();
+          need([a.rotation,a.zoom].every(v=>v==null||Number.isFinite(v))&&(a.zoom==null||a.zoom>0)&&
+            [a.flipX,a.flipY,a.reset].every(v=>v==null||typeof v==='boolean'),'용지 보기 인자를 확인하세요.');
+          if(a.reset) { setPaperViewFlipX(false); setPaperViewFlipY(false); setPaperRotation(0); resetPaperZoom(); }
+          if(a.flipX!=null) setPaperViewFlipX(a.flipX);
+          if(a.flipY!=null) setPaperViewFlipY(a.flipY);
+          if(a.rotation!=null) setPaperRotation(a.rotation*Math.PI/180);
+          if(a.zoom!=null) setPaperZoom(a.zoom);
+          return {zoom:paperZoomValue(),rotation:paperRotationValue()*180/Math.PI,flipX:!!state.conte.paperViewFlipX,flipY:!!state.conte.paperViewFlipY};
+        },
+        'draw.pen'(a) {
+          const {layer,paper}=drawingTarget(a), pts=strokePoints(a.points,a);
+          need(gengaLayerEffVisible(layer)&&!state.genga.sel&&!state.genga.transformBox&&!state.genga.fxOpenId&&!state.genga.silDebug&&
+            !state.paint.editTool&&!state.paint.eyedropper&&state.paint.tool==='pen'&&!paintToolErases()&&!paintShapeToolKind()&&
+            !paintInputQueueState&&!canvasPointerSession('genga-stroke')&&!state.genga.playing,'일반 펜과 보이는 편집 셀을 선택하세요.');
+          need(pts.every(p=>Array.isArray(p)&&[2,3].includes(p.length)&&
+            p.every(Number.isFinite)&&p[0]>=0&&p[0]<paper.w&&p[1]>=0&&p[1]<paper.h&&(p.length===2||p[2]>=0&&p[2]<=1)),'펜 경로를 확인하세요.');
+          const sample=(clientX,clientY)=>gengaPreviewPointerXY({clientX,clientY});
+          const origin=sample(0,0),right=sample(1,0),down=sample(0,1);
+          need(origin&&right&&down,'캔버스를 확인하세요.');
+          const u=right.x-origin.x,v=right.y-origin.y,w=down.x-origin.x,h=down.y-origin.y,det=u*h-v*w;
+          need(Number.isFinite(det)&&Math.abs(det)>1e-12,'캔버스 변환을 확인하세요.');
+          const event=(type,[x,y,p=1])=>new PointerEvent(type,{pointerType:'pen',pointerId:2147483646,isPrimary:true,
+            button:type==='pointermove'?-1:0,buttons:type==='pointerup'?0:1,pressure:p,cancelable:true,
+            clientX:((x-origin.x)*h-(y-origin.y)*w)/det,clientY:((y-origin.y)*u-(x-origin.x)*v)/det});
+          const before=top(),first=event('pointerdown',pts[0]);
+          const {color,customColor,colorSource,transparent}=state.paint;
+          if(a.color!==undefined) {
+            checkColor(a.color);
+            setPaintBrushColor(a.color.toLowerCase(),{custom:true});
+          }
+          try {
+            gengaPreviewPointerDown(first);
+            need(canvasPointerSession('genga-stroke')?.pointerId===first.pointerId,'펜 입력을 시작할 수 없습니다.');
+            for(const pt of pts.slice(1)) gengaPreviewPointerMove(event('pointermove',pt));
+            gengaPreviewPointerEnd(event('pointerup',pts.at(-1)));
+            paintInputFlushSync();
+            need(top()!==before,'펜 적용을 확인하세요.');
+            return {points:pts.length,size:activePaintSize(),color:activePaintColor()};
+          } finally {
+            if(a.color) Object.assign(state.paint,{color,customColor,colorSource,transparent});
+            if(canvasPointerSession('genga-stroke')?.pointerId===first.pointerId) gengaPreviewPointerEnd(event('pointercancel',pts[0]));
+          }
+        },
+        'conte.detail'(a) {
+          const p=conte(), c=findProjectCut(p,a.id);
+          need(c,'컷 ID를 확인하세요.');
+          const owner=cutGroupSiblingCuts(p,c)[0]||c, slot=videoSlotForCutId(p,c.id),blocks=dialogBlocksForDisplay(p,c);
+          const start=a.index??0;
+          need(Number.isInteger(start)&&start>=0,'조회 시작 순번을 확인하세요.');
+          return {id:c.id,ownerId:owner.id,cutNo:c.cutNo,frames:timelineGroupItemForOwner(p,owner.id)?.frames??owner.durationFrames,
+            overlaps:buildVideoTimelineCached(p).overlaps.filter(o=>o.inCutId===owner.id||o.outCutId===c.id),
+            panelFrames:slot?.frames??allocatedPictureFrames(c),first:slot?.startFrame,action:short(c.actionText,4096),
+            cols:conteFixedPaperCols(c),rows:conteFixedPaperRows(c),paperFrame:picturePanelPaperShowFrame(slot),
+            scope:conteSilentDialogueScope(p),target:projectTargetFrames(p),total:videoTimelineDisplayTotalFrames(p),
+            layers:activeConteLayersForCut(p,c.id).map(({layer,lane,range})=>({id:layer.id,name:layer.name,locked:!!layer.locked,
+              lane,firstPanelId:range.slots[range.startIndex].cut.id,lastPanelId:range.slots[range.endIndex].cut.id,selected:selectedConteLayerSet().has(layer.id)})),
+            count:blocks.length,dialog:blocks.slice(start,start+12).map(b=>{
+              const groupId=dialogueGroupForBlock(p,b)?.id;
+              return {id:b.id,kind:b.kind,body:short(b.body,2048),
+                speaker:short(b.speaker,128),suffix:short(b.suffix,128),group:!!groupId,groupId};
+            })};
+        },
+        'conte.panel'(a) {
+          const p=conte(), c=findProjectCut(p,a.id);
+          need(c,'패널을 확인하세요.');
+          const before=new Set(p.cuts.map(x=>x.id));
+          if (a.action==='add') addPicturePanelAfterCutPreserveLayerSelection(c.id);
+          else if (a.action==='split') {
+            need(picturePanelSplitPlan(p,c.id)?.fits,'패널 내부로 재생 위치를 옮기고 레이어 수를 확인하세요.');
+            splitPicturePanelAtPlayhead(c.id);
+          } else if (a.action==='promote') {
+            need(cutGroupSiblingCuts(p,c)[0]?.id!==c.id,'이미 컷의 첫 패널입니다.');
+            promotePicturePanelToCut(c.id);
+          } else if (a.action==='duration') {
+            need(Number.isInteger(a.frames)&&a.frames>0&&!inspectorPanelDurationBlockReason(p,c.id,a.frames),'패널 길이를 확인하세요.');
+            runTimelineStructureCommand('Edit panel time',q=>updatePanelDurationFrames(q,c.id,a.frames));
+          } else throw new Error('패널 동작을 확인하세요.');
+          const created=conte().cuts.find(x=>!before.has(x.id));
+          if (['add','split'].includes(a.action)) need(created,'패널 추가를 확인하세요.');
+          return OPS['conte.detail']({id:created?.id??c.id});
+        },
+        'conte.paper'(a) {
+          const p=conte(),c=findProjectCut(p,a.id);
+          need(c,'컷을 확인하세요.');
+          if(a.action==='auto') setContePaperCellsAuto(c.id);
+          else if(a.action==='cols'||a.action==='rows') {
+            need(Number.isInteger(a.count)&&a.count>=1&&a.count<=(a.action==='cols'?3:ROWS_PER_PAGE),'칸 수를 확인하세요.');
+            setContePaperCell(c.id,a.action,a.count);
+          } else if(a.action==='preview') {
+            const slot=videoSlotForCutId(p,c.id);
+            need(slot&&(a.clear || Number.isInteger(a.frame)&&a.frame>=slot.startFrame&&a.frame<slot.endFrame),'표시 프레임을 확인하세요.');
+            setPicturePanelPaperShowFrame(c.id,a.clear?null:a.frame);
+          } else throw new Error('용지 동작을 확인하세요.');
+          return OPS['conte.detail'](a);
+        },
+        'conte.scope'(a) {
+          conte();
+          need(['panel','cut'].includes(a.scope),'자막·볼드 구간을 확인하세요.');
+          setConteSilentDialogueScope(a.scope);
+          return conteSilentDialogueScope(conte());
+        },
+        'conte.target'(a) {
+          conte();
+          need(Number.isInteger(a.frames)&&a.frames>=0,'목표 프레임 수를 확인하세요.');
+          runTargetTimeCommand('Edit target time',p=>{
+            p.settings ||= {};
+            p.settings.targetDurationFrames=a.frames;
+            p.settings.targetDurationManual=a.frames>0;
+          });
+          return projectTargetFrames(conte());
+        },
+        'conte.dialog.move'(a) {
+          const p=conte(),hit=findDialogBlockAnywhere(p,a.id);
+          need(hit?.cut&&findProjectCut(p,a.cutId)&&!dialogueGroupForBlock(p,hit.block),'독립 대사와 대상 패널을 확인하세요.');
+          need(moveDialogBlockToCut(a.id,a.cutId,false),'대사를 이동할 수 없습니다.');
+        },
+        'project.summary'(a) {
+          need(a.limit==null || Number.isInteger(a.limit)&&a.limit>=1&&a.limit<=200,'조회 개수를 확인하세요.');
+          return OPS.info(a);
+        },
+        'timeline.edit'(a) {
+          const gt=genga(), {id,action,name,frames,index}=a;
+          need(!state.genga.sel && !state.genga.transformBox && !audioRecordingInProgress(state.project),'선택·녹음을 먼저 마쳐 주세요.');
+          need(gengaTimelineEntries(state.project).some(t=>gengaTimelineId(t)===id),'타임라인을 확인하세요.');
+          if (action==='select') {
+            if(id!==gengaTimelineId(gt)) need(gengaSwitchTimeline(id),'전환할 수 없습니다.');
+          } else {
+            need(['add','duplicate','move','rename','delete'].includes(action),'타임라인 동작을 확인하세요.');
+            if (['add','duplicate','rename'].includes(action)) need(typeof name==='string' && name.trim() && name.length<=120,'이름이 필요합니다.');
+            if (action==='move') need(Number.isInteger(index)&&index>=0,'0부터 시작하는 순번이 필요합니다.');
+            if (frames!=null) need(action==='add'&&Number.isInteger(frames)&&frames>=1&&frames<=9999,'길이를 확인하세요.');
+            need(gengaEditTimelineBank(action,id,{name,index,fps:gt.fps,frames:frames??gt.totalFrames}),'타임라인을 편집할 수 없습니다.');
+          }
+          return {id:gengaTimelineId(genga())};
+        },
+        'exposure.place'(a) {
+          const L=layerOf(a.layerId),e=expOf(L,a.expId),dest=keyFrame(a.to),delta=dest-e.startFrame;
+          timingUnlocked(L);
+          need(delta && !gengaLayerIsFixedRow(L) && !gengaSerifuSectionOf(L,e),'대사 구간과 목적지를 확인하세요.');
+          const drag={layer:L,layerId:L.id,expId:e.id,companions:[],nextStart:dest,nextHold:e.holdFrames};
+          need(!gengaMoveBlocked(gengaMoveRows([drag]),delta,!!a.copy),'셀 위치가 겹칩니다.');
+          if (a.copy) gengaDuplicateCels(drag,delta);
+          else runCommand('原画コマ移動',p=>{gengaFindExposure(p,L.id,e.id).startFrame=dest;});
+          const placed=gengaExposureAt(layerOf(L.id),dest);
+          need(placed?.startFrame===dest,'셀 위치를 확인하세요.');
+          return {id:placed.id};
+        },
+        'douga.tsume'(a) {
+          const L=layerOf(a.layerId),e=expOf(L,a.expId),offsets=e.dougaOffsets||[];
+          need(offsets.length && !state.genga.dougaEdit.draft,'중간 표시와 편집 상태를 확인하세요.');
+          if (a.clear || [a.ratios,a.x,a.y,a.scale,a.shown].some(v=>v!=null)) {
+            timingUnlocked(L);
+            const chart={...e.tsume};
+            if (a.ratios!=null) {
+              need(Array.isArray(a.ratios)&&a.ratios.length===offsets.length&&a.ratios.every((v,i)=>Number.isFinite(v)&&v>(i?a.ratios[i-1]:0)&&v<1),'중간 표시마다 0~1 사이의 증가하는 비율이 필요합니다.');
+              chart.ratios=Object.fromEntries(offsets.map((o,i)=>[o,a.ratios[i]]));
+            }
+            for(const k of ['x','y','scale','shown']) if(a[k]!=null) chart[k]=a[k];
+            need([chart.x,chart.y,chart.scale].every(v=>v==null||Number.isFinite(v))&&(chart.shown==null||typeof chart.shown==='boolean'),'위치·표시 값을 확인하세요.');
+            gengaTsumeCommit(L,e,a.clear ? null : chart);
+          }
+          if (a.all!=null) { need(typeof a.all==='boolean','전체 표시 값을 확인하세요.'); gengaTsumeSetAll(a.all); }
+          const item=expOf(layerOf(L.id),e.id);
+          return {offsets,chart:item.tsume,all:Boolean(gtOf().tsumeAll),ratios:offsets.map((o,i)=>gengaTsumeRatio(item,i))};
+        },
+        'keys.list'(a) {
+          const keys = trackKeys(a);
+          const start = a.start ?? 1, limit = a.limit ?? 50;
+          need(Number.isInteger(start)&&start>0&&Number.isInteger(limit)&&limit>0&&limit<=200,'키 범위를 확인하세요.');
+          const page = keys.filter(k=>k.frame>=start);
+          return {items:page.slice(0,limit),total:keys.length,next:page[limit]?.frame};
+        },
+        'keys.move'(a) {
+          const keys=trackKeys(a,true), dest=keyFrame(a.to);
+          need(!keys.some(k=>k.frame===dest),'이동할 프레임에 키가 있습니다.');
+          if (a.track==='camera') gengaMoveCameraKeyframes([a.frame],dest-a.frame);
+          else gengaFxMoveKeyframes(a.layerId,[a],dest-a.frame);
+          need(trackKeys(a).some(k=>k.frame===dest),'키 이동 결과를 확인하세요.');
+        },
+        'keys.delete'(a) {
+          trackKeys(a,true);
+          if (a.track==='camera') gengaRemoveCameraKeyframe(a.frame);
+          else gengaFxDeleteKeyframe(a.layerId,a.track,a.frame);
+          need(!trackKeys(a).some(k=>k.frame===a.frame),'키 삭제 결과를 확인하세요.');
+        },
+        'keys.curve'(a) {
+          const keys=trackKeys(a,true);
+          need(keys.some(k=>k.frame>a.frame),'다음 키가 필요합니다.');
+          need(a.curve!=null ? a.track==='camera' && !a.interp && cameraBezierPoints({cameraCurve:a.curve}) :
+            ['linear','ease','easeIn','easeOut','smooth','hold'].includes(a.interp),'보간 방식이나 카메라 제어점을 확인하세요.');
+          const edit=arr=>{
+            const k=arr.find(k=>k.frame===a.frame);
+            setKeyInterp(k,a.interp==='linear'?undefined:a.interp);
+            if (a.curve) k.cameraCurve=a.curve.slice();
+          };
+          if (a.track==='camera') runGengaCameraCommand('カメラキー補間',p=>edit(p.gengaTimeline.cameraWork.keyframes));
+          else gengaFxLayerEdit('FXキー補間',a.layerId,L=>edit(L.fx[a.track]));
+          return trackKeys(a).find(k=>k.frame===a.frame);
+        },
+        'fx.key'(a) {
+          need(a.track!=='camera','레이어 트랙을 지정하세요.');
+          trackKeys(a);
+          const L=layerOf(a.layerId),frame=keyFrame(a.frame),patch={};
+          unlocked(L);
+          for(const k of Object.keys(GENGA_FX_DEFAULTS[a.track])) {
+            if(a[k]==null) continue;
+            need(Number.isFinite(a[k]) && Math.abs(a[k])<=100000,'FX 수치를 확인하세요.');
+            patch[k]=a[k];
+          }
+          need(Object.keys(patch).length && (patch.scale==null || patch.scale>=0.01) &&
+            (patch.v==null || patch.v>=0 && patch.v<=(a.track==='opacity'?1:100)),'FX 범위를 확인하세요.');
+          gengaFxUpsertKeyframe(L.id,a.track,patch,frame);
+          return trackKeys(a,true).find(k=>k.frame===frame);
+        },
+        'fx.origin'(a) {
+          const L=layerOf(a.layerId); unlocked(L);
+          need(!gengaLayerIsFixedRow(L)&&[a.x,a.y].every(Number.isFinite),'기준점을 확인하세요.');
+          gengaSetFxOrigin(L.id,a.x,a.y);
+        },
+        'camera.patch'(a) {
+          const frame=keyFrame(a.frame),rect=gengaCameraWorkAt(genga(),frame);
+          need(['x','y','w','h','rotation'].some(k=>a[k]!=null),'카메라 값을 지정하세요.');
+          OPS['camera.key']({...rect,...a});
+          return gengaCameraWorkAt(genga(),frame);
+        },
+        'draw.stroke'(a) {
+          return draw(a,[{points:a.points,size:a.size,color:a.color}]);
+        },
+        'draw.strokes'(a) { return draw(a,a.strokes); },
+        'draw.text'(a) {
+          const {layer,frame,paper} = drawingTarget(a);
+          need(!gengaLayerDrawsVector(layer) && !state.genga.sel && !state.genga.transformBox && !state.genga.stamp?.work, '선택 없는 래스터 셀이 필요합니다.');
+          const {text,font='sans-serif',size=32,x,y} = a;
+          need(typeof text==='string' && text.trim() && typeof font==='string' && Number.isInteger(size) && size===textStampSizeClamp(size) &&
+            x>=0 && x<paper.w && y>=0 && y<paper.h && [x,y].every(Number.isFinite), '텍스트·글꼴·크기·중심 좌표를 확인하세요.');
+          const saved = {...textStampSession}, prior = state.genga.stamp, before = top();
+          try {
+            Object.assign(textStampSession,{text,font,size,stamp:null,key:''});
+            const stamp = ensureTextStampRaster();
+            need(stamp,'텍스트 크기 한도를 확인하세요.');
+            state.genga.stamp = {textStamp:true,patch:stamp.image,w:stamp.width,h:stamp.height,work:null,workKey:''};
+            gengaPlaceStamp(layer,frame,x,y);
+            need(before!==top(),'텍스트 적용을 확인하세요.');
+            return {width:stamp.width,height:stamp.height,color:activePaintColor()};
+          } finally {
+            state.genga.stamp = prior;
+            if (textStampSession.stamp) paintReleaseCanvas(textStampSession.stamp.image);
+            Object.assign(textStampSession,saved);
+          }
+        },
+        'canvas.view'(a) {
+          genga();
+          const {zoom,rotation,flipX,flipY,x,y,reset} = a;
+          need([x,y,rotation,zoom].every(v=>v==null || Number.isFinite(v)&&Math.abs(v)<=100000) &&
+            [flipX,flipY,reset].every(v=>v==null || typeof v==='boolean') && (zoom==null || zoom>0),'보기 인자를 확인하세요.');
+          if (reset) { resetPreviewViewOrientation(); gengaZoomReset(); }
+          if (rotation!=null) setGengaViewRot(rotation*Math.PI/180);
+          if (flipX!=null) setGengaViewFlipX(flipX);
+          if (flipY!=null) setGengaViewFlipY(flipY);
+          if (zoom!=null) {
+            state.genga.zoom = gengaClampZoom(zoom);
+            drawGengaPreview();
+            updateGengaZoomLabel();
+          }
+          if (x!=null || y!=null) {
+            if (x!=null) state.genga.panX=x;
+            if (y!=null) state.genga.panY=y;
+            gengaViewChanged();
+          }
+          return {zoom:state.genga.zoom,x:state.genga.panX,y:state.genga.panY,rotation:previewViewRotValue()*180/Math.PI,
+            flipX:!!state.previewViewFlipX,flipY:!!state.previewViewFlipY};
+        },
+        'selection.rect'(a) {
+          const {layer,frame,paper} = drawingTarget(a);
+          const {x,y,w,h} = a;
+          need(!state.genga.sel && !state.genga.transformBox && [x,y,w,h].every(Number.isInteger) &&
+            x>=0 && y>=0 && w>0 && h>0 && x+w<=paper.w && y+h<=paper.h, '기존 선택과 범위를 확인하세요.');
+          const mask = document.createElement('canvas');
+          mask.width=paper.w; mask.height=paper.h;
+          mask.getContext('2d').fillRect(x,y,w,h);
+          const before = gengaSelSnapshot();
+          need(gengaSelectMask(layer,frame,mask,'replace') && state.genga.sel, '선택할 수 없습니다.');
+          gengaPushSelCommand('選択',before,gengaSelSnapshot());
+          drawGengaPreview();
+          return state.genga.sel.bounds;
+        },
+        'selection.transform'(a) {
+          const {layer,frame,paper} = drawingTarget(a);
+          const sel = state.genga.sel;
+          need(sel && String(sel.layerId)===String(layer.id) && sel.frame===frame && gengaSelIsPristine(sel) &&
+            gengaRangeAllowsTransform(layer,frame) && !gengaTransformExtraTargets(sel).length, '한 셀의 변형 전 선택이 필요합니다.');
+          const {dx=0,dy=0,scale=1,rotation=0} = a;
+          need([dx,dy,scale,rotation].every(Number.isFinite) && scale>0 && scale<=8, '변형 값을 확인하세요.');
+          const angle=rotation*Math.PI/180,c=Math.cos(angle)*scale,s=Math.sin(angle)*scale;
+          const b=sel.bounds,cx=b.x+b.w/2,cy=b.y+b.h/2;
+          const base=gengaSelIdentityQuad(sel);
+          const quad=base.map(([x,y])=>[cx+dx+c*(x-cx)-s*(y-cy),cy+dy+s*(x-cx)+c*(y-cy)]);
+          need(!transformQuadIsIdentity(quad,base) && quad.every(([x,y])=>x>=0 && y>=0 && x<=paper.w && y<=paper.h),
+            '변형 결과가 같거나 용지를 벗어납니다.');
+          const before=top();
+          gengaSetTransformBoxQuad(sel,quad);
+          gengaApplySelectionTransform();
+          need(before!==top(), '변형 적용을 확인하세요.');
+        },
+        'selection.clear'(a) {
+          drawingTarget(a);
+          need(state.genga.sel && gengaSelIsPristine(state.genga.sel), '진행 중인 변형을 확인하세요.');
+          gengaClearSelection();
+        },
+        'frame.set'(a) {
+          const frame = a.frame;
+          need(Number.isSafeInteger(frame), '프레임 번호를 확인하세요.');
+          if (state.project.kind === 'genga') {
+            const n = gengaFrameOrdinal(genga(), frame);
+            need(n === gengaClampFrame(n), '원화 프레임 범위를 확인하세요.');
+            setGengaFrame(n);
+          } else {
+            need(frame >= 0 && frame < videoTimelineDisplayTotalFrames(conte()), '콘티 프레임 범위를 확인하세요.');
+            seekVideoPlayheadToFrame(frame);
+          }
+        },
+        'layer.select'(a) {
+          const layer = layerOf(a.id);
+          need(!gengaLayerIsFixedRow(layer), '고정 레이어는 선택할 수 없습니다.');
+          selectGengaLayer(layer.id);
+          setGengaFrame(gengaCurrentFrame());
+        },
+        // ## SECTION: AI operations, read
+        info(a) {
+          const p = state.project, lim = a.limit || 50, cut = arr => ({ items: arr.slice(0, lim), total: arr.length, truncated: arr.length > lim });
+          if (p.kind !== 'genga') {
+            return { kind: p.kind, title: p.title, fps: fpsForProject(p), cuts: cut((p.cuts || []).map(c => ({ id: c.id, cutNo: c.cutNo, frames: c.durationFrames, action: short(c.actionText, 30), dialog: short(c.dialogText, 30) }))) };
+          }
+          const gt = gtOf();
+          return {
+            kind: 'genga', title: p.title, fps: gt.fps, totalFrames: gt.totalFrames, markIn: gt.markIn, markOut: gt.markOut,
+            timelineId: gengaTimelineId(gt),
+            timelines: cut(gengaTimelineEntries(p).map((timeline, i) => ({ id: gengaTimelineId(timeline), name: gengaTimelineName(timeline, i) }))),
+            layers: cut(gt.layers.map(l => ({ id: l.id, name: l.name, role: l.role || 'cel', locked: !!l.locked, visible: l.visible !== false, exposures: (l.exposures || []).length }))),
+            audioClips: cut((gt.audioClips || []).map(c => ({ id: c.id, name: c.name, startFrame: c.startFrame, durationSec: c.durationSec, track: c.track, volume: c.volume }))),
+            dialogue: cut(gt.dialogue.entries.map(e => ({ id: e.id, text: short(e.text, 30), from: e.from, to: e.to, lane: e.lane, audioClipId: e.audioClipId || null, manual: !!e.chars, layerId: e.layerId || null })))
+          };
+        },
+        exposures(a) {
+          const L = layerOf(a.layerId), lim = a.limit || 200, list = gengaSortedExposures(L).map(e => ({ id: e.id, start: e.startFrame, hold: e.holdFrames, value: gengaExposureExplicitName(L, e) }));
+          return { layerId: L.id, items: list.slice(0, lim), total: list.length, truncated: list.length > lim, sheet: gengaLayerSheetTokens(gtOf(), L, gtOf().totalFrames).join(' ') };
+        },
+        // ## SECTION: AI operations, lip sync
+        'lipsync.align': lipsyncAlign,
+        'lipsync.bake': lipsyncBake,
+        'lipsync.check': async a => { const r = await lipsyncCheck(a, false); return { warnings: r.reduce((n, x) => n + x.items.length, 0), entries: r.filter(x => x.items.length) }; },
+        'lipsync.sections'() {
+          const gt = genga();
+          return gt.layers.flatMap(L => gengaLipsyncSectionsWithSpans(gt, L).map(x => ({ layerId: L.id, id: x.sec.id, from: x.sec.from, to: x.sec.to,
+            start: x.sp.start, end: x.sp.end, cover: !!x.sec.cover, bodyLayerId: x.sec.bodyLayerId || null, bodyChangeFrame: x.sp.bodyChangeFrame })));
+        },
+        'lipsync.section'(a) {
+          const L = layerOf(a.layerId), body = bodyOf(L, a); unlocked(L);
+          const r = gengaMakeSerifuSection(L.id, int(a.start, 'start'), int(a.end, 'end'), int(a.from, 'from'), int(a.to, 'to'), { cover: !!a.cover, bodyLayerId: body });
+          need(r && r.ok, 'section ' + (r && r.reason || 'failed'));
+          return r;
+        },
+        'lipsync.body'(a) {
+          const L = layerOf(a.layerId), body = bodyOf(L, a); unlocked(L);
+          need((L.serifuSections || []).some(s => s.id === a.sectionId), 'no section ' + a.sectionId);
+          runCommand('口パク対応表', p => {
+            const S = p.gengaTimeline.layers.find(l => String(l.id) === String(L.id)).serifuSections.find(s => s.id === a.sectionId);
+            if (body) S.bodyLayerId = body; else delete S.bodyLayerId;
+          });
+        },
+        'lipsync.naka'() {
+          const out = [], gt = genga(), settings = gengaLipsyncSettings(gt);
+          gengaSheetNakaSerifuNotes(gt).forEach((m, id) => {
+            const list = [...m].filter(([, v]) => v).sort((x, y) => x[0] - y[0]).map(([f, v]) => f + ':' + v);
+            const manual = (layerOf(id).exposures || []).flatMap(e => (e.dougaOffsets || []).filter(o => e.nakaSerifu && o in e.nakaSerifu)
+              .map(o => (e.startFrame + o) + ':' + (e.nakaSerifu[o] === '' ? 'なし' : gengaNakaSerifuLabel(settings, e.nakaSerifu[o]) || e.nakaSerifu[o])));
+            if (list.length || manual.length) out.push(Object.assign({ layerId: id, notes: list.join(' ') }, manual.length ? { manual: manual.join(' ') } : {}));
+          });
+          return out;
+        },
+        'lipsync.nakaSet'(a) {
+          const L = layerOf(a.layerId); timingUnlocked(L);
+          const f = int(a.frame, 'frame'), e = gengaExposureAt(L, f), rel = e ? f - e.startFrame : -1;
+          need(e && (e.dougaOffsets || []).includes(rel), 'no douga mark at ' + f);
+          let shape = null;
+          if (a.mouth === 'none' || a.mouth === '') shape = '';
+          else if (a.mouth != null && a.mouth !== 'auto') {
+            const settings = gengaLipsyncSettings(gtOf()), m = String(a.mouth);
+            shape = GENGA_LIPSYNC_SHAPES.concat(settings.custom.map(c => c.id)).find(s => s === m || gengaNakaSerifuLabel(settings, s) === m);
+            need(shape, 'unknown mouth ' + m);
+          }
+          gengaSetNakaSerifu(L.id, e.id, rel, shape);
+        },
+        'lipsync.dump': async a => { const r = await lipsyncCheck(a, true); return deliver(new Blob([JSON.stringify(r, null, 1)], { type: 'application/json' }), base() + '.lipsync.json'); },
+        'lipsync.applyAligner'(a) {
+          const gt = genga(); need(a._bytes, 'lipsync.applyAligner needs file');
+          let data = null; try { data = JSON.parse(new TextDecoder().decode(a._bytes)); } catch (e) { data = null; }
+          need(data && data.format === 'moart-fa-chars/1' && Array.isArray(data.entries), 'not a moart-fa-chars/1 file');
+          const fps = gengaMediaFps(gt);
+          need(Math.abs(Number(data.fps) - fps) < 1e-6, 'fps ' + data.fps + ' != project ' + fps);
+          const want = a.entries ? new Set(a.entries.map(String)) : null, pick = id => !want || want.has(String(id));
+          const r = { applied: [], flagged: [], manual: [], textMismatch: [], bad: [], tooMany: [], skipped: [], missing: [] }, plan = [], seen = new Set();
+          for (const x of data.entries) {
+            const id = String(x && x.id); if (!pick(id)) continue;
+            if (seen.has(id)) { r.bad.push({ id, why: 'duplicate id' }); continue; }
+            seen.add(id);
+            const e = gengaDialogueFind(state.project, id); if (!e) { r.bad.push({ id, why: 'no dialogue' }); continue; }
+            if (x.text !== e.text) { r.textMismatch.push(id); continue; }
+            const chars = gengaDialogueChars(e.text), n = chars.length, len = e.to - e.from + 1;
+            const ok = Array.isArray(x.chars) && x.chars.length === n && x.chars.every((c, i) => c && c.i === i && c.ch === chars[i] && typeof c.koma === 'number' && isFinite(c.koma));
+            if (!ok) { r.bad.push({ id, why: 'chars do not match the text' }); continue; }
+            if (!a.force && gengaDialogueManualCharsValid(e.chars, n, len)) { r.manual.push(id); continue; }
+            const offs = x.chars.map(c => Math.round(c.koma) - e.from), fit = gengaDialogueFitChars(offs, n, len);
+            if (!fit) { r.tooMany.push(id); continue; }
+            const outside = offs.filter(o => o < 0 || o >= len).length, moved = Math.max(0, ...fit.map((v, i) => Math.abs(v - offs[i])));
+            const warn = (x.warn || []).filter(w => !/^outside:/.test(w));
+            if (outside) warn.push('outside:' + outside);
+            if (moved) warn.push('moved:' + moved);
+            if (x.from !== e.from || x.to !== e.to) warn.push('rangeChanged');
+            if (x.gaps && x.gaps.length) warn.push('gaps:' + x.gaps.length);
+            plan.push({ id, text: e.text, chars: fit }); r.applied.push(id);
+            if (warn.length) r.flagged.push({ id, warn });
+          }
+          (data.skipped || []).forEach(s => { if (s && pick(s.id)) { seen.add(String(s.id)); r.skipped.push({ id: String(s.id), why: s.why }); } });
+          gt.dialogue.entries.forEach(e => { if (pick(e.id) && !seen.has(String(e.id)) && gengaDialogueChars(e.text).length) r.missing.push(e.id); });
+          if (plan.length) runCommand('セリフ文字合わせ', p => plan.forEach(q => { const x = gengaDialogueFind(p, q.id); if (x && x.text === q.text) x.chars = q.chars; }));
+          return r;
+        },
+        // ## SECTION: AI operations, genga exports
+        'export.image': a => sessionExport('image', a),
+        'export.tvpp': a => sessionExport('tvpp', a),
+        'export.clip': a => sessionExport('clip', a),
+        async 'export.video'(a) {
+          genga(); stopGengaPlayback();
+          const name = base();
+          const r = await runGengaExportVideo({ outWidth: a.width, outFps: a.fps, openSink: null, audio: a.audio !== false, dougaFill: a.dougaFill, lipsync: a.lipsync }, () => {});
+          return Object.assign(deliver(r.blob, name + '.' + r.format), { frames: r.frames, width: r.outW, height: r.outH }, r.fallbackReason ? { realtimeFallback: r.fallbackReason } : {});
+        },
+        async 'export.gif'(a) {
+          genga(); stopGengaPlayback();
+          const name = base();
+          const r = await gengaExportGif({ outWidth: a.width, loop: a.loop !== false, dougaFill: a.dougaFill }, () => {});
+          return deliver(r.blob, name + '.gif');
+        },
+        'sheet.celRepeat'(a) {
+          genga();
+          const gt = state.project.gengaTimeline, duration = gengaShakuFrames(gt);
+          const directive = normalizeCelRepeatNotation({ ...a, kind:'celRepeat', label:'ブレ' });
+          need(directive, 'bad cel repeat notation');
+          need(directive.keys.length > 2 && directive.keys.at(-1)[1] === directive.keys[0][1], 'keys must return to the first cel, as in 1 2 1');
+          const labels = gengaSheetRowLabels(gt);
+          const layer = labels.cels.find(l => labels.byId[l.id] === directive.column);
+          need(layer, 'unknown cel column');
+          const tokens = gengaLayerSheetTokens(gt, layer, duration);
+          const current = gengaNormalizeSheetInfo(gt.sheetInfo || {});
+          const existing = (current.sheetDirectives || []).filter(d => d.layerId !== String(layer.id) || d.frame !== directive.frame);
+          const proposed = existing.concat({ ...directive, layerId: String(layer.id) });
+          const valid = gengaProjectCelRepeatNotation(gengaSheetDirectivesToColumns({ sheetInfo:{ sheetDirectives:proposed } }, labels), directive.column, tokens, duration);
+          need(valid?.marks.get(directive.frame)?.label === directive.label && valid.marks.has(directive.end)
+            && directive.omit.every(pair => valid.hidden.has(pair[0])), 'cel repeat notation does not match rendered keys');
+          runCommand('Apply imported sheet information', p => {
+            p.gengaTimeline.sheetInfo = gengaNormalizeSheetInfo({ ...current, sheetDirectives:proposed });
+          });
+          return directive;
+        },
+        'sheet.shootingMemo'(a) {
+          genga();
+          const title = typeof a.title === 'string' ? a.title.trim() : '';
+          const note = typeof a.note === 'string' ? a.note.trim() : '';
+          need(a.title === null || (title && title.length <= 44 && note.length <= 80 && !/[\r\n]/.test(title + note)), 'bad shooting memo');
+          runCommand('Apply imported sheet information', p => {
+            const gt = p.gengaTimeline;
+            const info = gengaNormalizeSheetInfo(gt.sheetInfo || {});
+            const pages = info.textMemos || {};
+            const memos = (pages[0] || []).filter(m => !m.shootingMemo);
+            if (title) memos.push({id:'shooting-memo', shootingMemo:{title, note}});
+            pages[0] = memos;
+            gt.sheetInfo = gengaNormalizeSheetInfo({...info, textMemos:pages});
+          });
+          return {title, note};
+        },
+        async 'export.sheetPng'(a) {
+          genga();
+          const project = gengaCaptureOutputProject(state.project), name = base();
+          const pages = gengaTimesheetPageCount(project), out = [];
+          for (let i = 0; i < pages; i++) {
+            const canvas = await conteRasterizeSvgToCanvas(gengaRenderTimesheetSvg(project, i), a.scale || 1);
+            out.push(deliver(await canvasToBlob(canvas, 'image/png'), name + '_sheet' + (pages > 1 ? '_' + (i + 1) : '') + '.png'));
+          }
+          return out;
+        },
+        async 'export.sheetMemoPng'(a) {
+          genga();
+          const project = gengaCaptureOutputProject(state.project);
+          const page = int(a.page ?? 1, 'page');
+          need(page <= gengaTimesheetPageCount(project), 'page outside sheet');
+          const svg = gengaRenderTimesheetSvg(project, page - 1, true);
+          need(svg.getAttribute('data-sheet-part') === 'memo', 'unsupported memo export');
+          const canvas = await conteRasterizeSvgToCanvas(svg, 1);
+          return deliver(await canvasToBlob(canvas, 'image/png'), base() + '_memo_' + page + '.png');
+        },
+        async 'export.sheetJson'() {
+          genga();
+          const project = gengaCaptureOutputProject(state.project), name = base();
+          await gengaPrepareInstrModes(project.gengaTimeline, true);
+          return deliver(new Blob([JSON.stringify(gengaBuildSheetSettingsJson(project), null, 2)], { type: 'application/json' }), name + '.sheet.json');
+        },
+        async 'douga.info'(a) {
+          const gt = genga(), f = int(a.frame, 'frame', 0), pw = gt.paper.w, ph = gt.paper.h, out = [];
+          const env = async drawings => {
+            const source = await pollUntil(() => gengaDougaSource(drawings, pw, ph), settled);
+            if (!source || !settled(source)) return 'not decoded';
+            const E = gengaDougaEnvelope(source.img, source.dr, pw, ph), v = E?.parts[0];
+            const r = n => Math.round(n * pw / E.W);
+            return v ? { cx: r(v.cx), cy: r(v.cy), size: r(v.size), radiusPx: r(E.r), parts: E.parts.length } : E ? 'empty after corrections' : null;
+          };
+          for (const l of gt.layers) {
+            if (l.visible === false || !l.exposures || (a.layerId != null && String(l.id) !== String(a.layerId))) continue;
+            const { exp: e, localFrame } = gengaResolveExposureSample(l, f);
+            if (!e?.dougaOffsets?.length) continue;
+            const k = gengaDougaIndex(e, localFrame - e.startFrame), span = gengaDougaSpan(l, e, { output: true });
+            const shown = k < 0 ? 'key before first dot' : span ? 'silhouette' : gengaDougaMemberArt({ layer: l, e }) ? 'no next drawing' : 'empty key';
+            const row = { layerId: l.id, name: l.name, cel: gengaExposureExplicitName(l, e), dots: e.dougaOffsets.length, k, t: k < 0 ? 0 : +gengaTsumeRatio(e,k).toFixed(4), next: span ? (span.to.loop ? 'loop' : 'next') : null, shown };
+            if (shown === 'silhouette') Object.assign(row, { from: await env(span.from), to: await env(span.to.drs) });
+            out.push(row);
+          }
+          return { frame: f, unit: 'paper px', layers: out };
+        },
+        async 'douga.render'(a) {
+          const gt = genga(), frames = (a.frames || [a.frame]).map(v => int(v, 'frame', 0)), fill = a.dougaFill !== false;
+          const d = gengaVideoOutputDims(gt.camera.w, gt.camera.h, a.width || 960), prep = gengaExportPreparation(gt, { dougaFill: fill });
+          try {
+            await prep.warm(() => {}, frames);
+            const out = [];
+            for (const f of frames) {
+              const c = document.createElement('canvas');
+              await gengaRenderExportFrame(c, f, d.w, d.h, prep, prep.check);
+              out.push(deliver(await canvasToBlob(c, 'image/png'), base() + '_' + String(f).padStart(4, '0') + (fill ? '_douga' : '_key') + '.png'));
+            }
+            return out;
+          } finally { prep.close(); }
+        },
+        async 'douga.sil.get'(a) {
+          const s = await silTarget(a), M = gengaDougaEnvMask(s.img, s.dr, s.pw, s.ph);
+          const kx = s.pw / (M ? M.W : s.pw), ky = s.ph / (M ? M.H : s.ph), parts = [];
+          if (M) {
+            const E = gengaDougaEnvelope(s.img, s.dr, s.pw, s.ph);
+            const traced = new Set(E.parts.map(p => p.start));
+            silParts(M).forEach((c, i) => parts.push({ i, x: Math.round(c.x0 * kx), y: Math.round(c.y0 * ky), w: Math.round((c.x1 - c.x0 + 1) * kx), h: Math.round((c.y1 - c.y0 + 1) * ky), area: Math.round(c.area * kx * ky), traced: traced.has(c.start) }));
+          }
+          const drawing = gengaSilBounds(s.dr, s.pw, s.ph);
+          return { layerId: s.layer.id, exposureId: s.e.id, cel: gengaExposureExplicitName(s.layer, s.e), unit: 'paper px', drawing, fixes: s.dr.silFix || [], parts,
+            tags: (s.dr.silFix || []).filter(f => f.tag != null).map(f => ({ tag: f.tag, at: [Math.round(drawing.x + f.at[0] * drawing.w), Math.round(drawing.y + f.at[1] * drawing.h)] })) };
+        },
+        async 'douga.sil.suggest'(a) {
+          const s = await silTarget(a);
+          need(gengaSilAppendTarget({ layer: s.layer, e: s.e, drawing: s.dr }), 'layer or the last drawn member of its cell group is locked');
+          const candidates = await pollUntil(() => gengaSilRecordableSuggestions({ layer: s.layer, e: s.e, drawing: s.dr }, s.pw, s.ph), settled);
+          need(candidates && settled(candidates), 'silhouette source not decoded');
+          return { layerId: s.layer.id, exposureId: s.e.id, unit: 'paper px', candidates };
+        },
+        async 'douga.sil.png'(a) {
+          const s = await silTarget(a), M = gengaDougaEnvMask(s.img, s.dr, s.pw, s.ph);
+          const overlay = gengaDougaDiagCanvas(s.img, s.dr, s.pw, s.ph, '#ffecb4', M);
+          const W = Math.min(1280, s.pw), sc = W / s.pw, c = document.createElement('canvas');
+          c.width = overlay?.width ?? W; c.height = overlay?.height ?? Math.round(s.ph * sc);
+          const x = c.getContext('2d');
+          x.fillStyle = '#7d8a99'; x.fillRect(0, 0, c.width, c.height);
+          const drawing = gengaDougaAlphaCanvas(s.img, s.dr, c.width, c.height, s.pw, s.ph);
+          x.drawImage(drawing, 0, 0);
+          paintReleaseCanvas(drawing);
+          if (overlay) {
+            x.globalCompositeOperation = 'multiply';
+            x.drawImage(overlay, 0, 0);
+            x.globalCompositeOperation = 'source-over';
+            paintReleaseCanvas(overlay);
+            x.font = 'bold 18px sans-serif'; x.fillStyle = '#c00000';
+            silParts(M).forEach((p, i) => x.fillText(String(i), p.x0 * c.width / M.W, Math.max(16, p.y0 * c.height / M.H)));
+          }
+          const file = deliver(await canvasToBlob(c, 'image/png'), base() + '_' + String(s.f).padStart(4, '0') + '_' + s.layer.name + '_sil.png');
+          return Object.assign(file, { paperPerPx: [s.pw / c.width, s.ph / c.height] });
+        },
+        async 'douga.sil.render'(a) {
+          const gt = genga(), layer = layerOf(a.layerId), f = int(a.frame, 'frame', 0);
+          const { exp: e, localFrame } = gengaResolveExposureSample(layer, f), { w: pw, h: ph } = gt.paper;
+          const k = e ? gengaDougaIndex(e, localFrame - e.startFrame) : -1;
+          need(k >= 0, 'no intermediate drawing at frame ' + f);
+          need(pw * ph <= 16000000, 'paper exceeds 16 megapixels');
+          const lead = gengaDougaGroupMembers(layer, e)?.[0] || { layer, e };
+          const cv = await pollUntil(() => gengaDougaSilhouetteFor(lead.layer, lead.e, k, pw, ph, null, undefined, undefined, pw), settled);
+          need(cv && settled(cv), 'intermediate silhouette unavailable');
+          try {
+            return deliver(await canvasToBlob(cv, 'image/png'), base() + '_' + String(f).padStart(4, '0') + '_sil_native.png');
+          } finally {
+            paintReleaseCanvas(cv);
+          }
+        },
+        'douga.sil.brush'(a) {
+          need(a.mode === 'add' || a.mode === 'cut', 'mode must be add or cut');
+          need(Number.isFinite(a.r) && a.r > 0, 'positive radius r is required');
+          return OPS['douga.sil.edit']({ ...a, shape: 'brush' }, { brush: a.mode });
+        },
+        'douga.sil.lasso'(a) {
+          return OPS['douga.sil.edit']({ ...a, shape: 'poly' });
+        },
+        async 'douga.sil.edit'(a, brush) {
+          const s = await silTarget(a), mode = String(a.mode || ''), shape = String(a.shape || '');
+          need(GENGA_SIL_MODES.includes(mode), 'mode must be add, cut or drop');
+          need(brush || shape !== 'brush', 'use douga.sil.brush for brush strokes');
+          const { x: dx, y: dy, w: dw, h: dh } = gengaSilBounds(s.dr, s.pw, s.ph);
+          const toPaper = a.coords === 'drawing' ? p => [dx + p[0] * dw, dy + p[1] * dh] : p => p;
+          const entry = { ...(brush || { shape, mode }), pts: (a.pts || []).map(toPaper), r: a.r == null ? undefined : (a.coords === 'drawing' ? a.r * dw : a.r) };
+          need(gengaSilEditNormalize({ ...entry, pts: entry.pts.map(p => gengaSilDrawingPoint(p, s.dr, s.pw, s.ph)), r: entry.r == null ? undefined : entry.r / dw }),
+            'invalid shape: brush needs 1+ points and radius; poly needs 3+ points; legacy rect/ellipse and stroke are supported');
+          const target = gengaSilAppendTarget({ layer: s.layer, e: s.e, drawing: s.dr });
+          need(target, 'layer or the last drawn member of its cell group is locked');
+          const added = gengaSilFixFromPaper(entry, target.drawing, s.pw, s.ph);
+          need(added, 'correction falls outside the drawing it is recorded on');
+          const into = { ...s, layer: target.layer, e: target.e };
+          silCommit(into, list => list.concat([added]));
+          return { layerId: target.layer.id, exposureId: target.e.id, fixes: currentSilFixes(into).length, added };
+        },
+        async 'douga.sil.pairs'(a) {
+          const s = await silTarget(a);
+          const keys = await pollUntil(() => gengaSilPairChain(s.layer, s.pw, s.ph), settled);
+          need(Array.isArray(keys), 'silhouette sources not decoded');
+          return { layerId: s.layer.id, unit: 'paper px', keys: keys.map(k => ({ frame: k.frame, parts: k.parts.map(q => ({ symbol: q.symbol, explicit: q.tag != null, conflict: q.conflict, at: q.at.map(Math.round), area: q.area })) })) };
+        },
+        async 'douga.sil.tag'(a) {
+          const s = await silTarget(a), tag = String(a.tag == null ? '' : a.tag).trim();
+          need(tag, 'tag is required');
+          const f = a.remove ? null : gengaSilEditNormalize({ tag, at: a.coords === 'drawing' ? a.at : gengaSilDrawingPoint(a.at, s.dr, s.pw, s.ph) });
+          need(a.remove || f, 'at must be [x, y]');
+          silCommit(s, list => list.filter(x => x.tag !== tag).concat(f ? [f] : []));
+          return { exposureId: s.e.id, tag, at: f ? f.at : null };
+        },
+        async 'douga.sil.paper'(a) {
+          const s = await silTarget(a);
+          const f = a.rgb == null ? null : gengaSilEditNormalize({ paper: a.rgb, tol: a.tol });
+          need(a.rgb == null || f, 'rgb must be [r, g, b]');
+          silCommit(s, list => list.filter(x => !Array.isArray(x.paper)).concat(f ? [f] : []));
+          return { exposureId: s.e.id, paper: f };
+        },
+        async 'douga.sil.clear'(a) {
+          const s = await silTarget(a);
+          silCommit(s, () => []);
+          return { exposureId: s.e.id, fixes: 0 };
+        },
+        'export.dialogueJson'() { return deliver(new Blob([JSON.stringify(gengaDialogueTimingJson(genga()), null, 2)], { type: 'application/json' }), base() + '.dialogue.json'); },
+        async 'export.layers'(a) {
+          genga();
+          const owner = projectIoOwner(), project = gengaCaptureOutputProject(owner.project);
+          const root = await navigator.storage.getDirectory(), name = 'moart-agent-' + crypto.randomUUID();
+          const dir = await root.getDirectoryHandle(name, { create: true });
+          try {
+            const r = await runGengaBatchImageExport(dir, { owner, outputProject: project, format: a.format === 'jpeg' ? 'jpeg' : 'png', whiteBg: !!a.whiteBg, padding: a.padding || 0, quality: 0.92,
+              includePaper: !!a.paper, includeSheet: a.sheet !== false && timesheetFpsSupported(project.gengaTimeline), includeCameraImage: a.camera !== false, revisionPaperBg: false, frameTicks: !!a.frameTicks }, () => {});
+            need(!r.canceled && !(r.failures && r.failures.length), 'layer export failed: ' + (r.failures || []).slice(0, 3).map(f => String(f && (f.name || f.label || f.error) || f)).join(', '));
+            const files = [], parts = [], check = a[stable];
+            const zip = check && zipStoreWriter(async bytes => { check(); parts.push(bytes); });
+            const walk = async (dir, prefix) => {
+              for await (const [n, item] of dir.entries()) {
+                if (item.kind === 'directory') await walk(item, prefix + n + '__');
+                else {
+                  check?.();
+                  const file = await item.getFile();
+                  const blob = new Blob([await file.arrayBuffer()], {type:file.type});
+                  if (zip) {
+                    check();
+                    await zip.addBlob(prefix + n, blob, check);
+                    continue;
+                  }
+                  files.push(deliver(blob, prefix + n));
+                  await new Promise(r => setTimeout(r, 150));
+                }
+              }
+            };
+            await walk(dir, '');
+            if (zip) {
+              await zip.finish();
+              check();
+              files.push(deliver(new Blob(parts, {type:'application/zip'}), base() + '-layers.zip'));
+            }
+            return { written: r.written, total: r.total, failures: (r.failures || []).length, files };
+          } finally { await root.removeEntry(name, { recursive: true }).catch(() => {}); }
+        },
+        // ## SECTION: AI operations, conte exports
+        async 'export.pdf'() { conte(); const r = await buildProjectPagesPdf(() => {}); return deliver(r.blob, r.fileName || base() + '.pdf'); },
+        async 'export.conteVideo'(a) {
+          const p = conte();
+          need(Number.isFinite(a.start ?? 0) && (a.start ?? 0) >= 0 &&
+            (a.end == null || Number.isFinite(a.end) && a.end > (a.start ?? 0)), '영상 시작·종료 초를 확인하세요.');
+          stopTimelinePlayback();
+          const dims = conteExportOutputDims(p);
+          const r = await runConteExportVideo({ project: p, outWidth: dims.w, outHeight: dims.h, outFps: a.fps || fpsForProject(p), startSec: a.start || 0, endSec: a.end == null ? null : Number(a.end),
+            frameCrop: true, showCameraFrame: false, subtitle: !!a.subtitle, videoMedia: a.media !== false, bold: false, cutInfo: !!a.cutInfo, skipMarkers: false, openSink: null }, () => {});
+          return deliver(r.blob, base() + '.' + (r.format || 'mp4'));
+        },
+        // ## SECTION: AI operations, audio
+        async 'audio.add'(a) {
+          genga(); need(a._bytes, 'audio.add needs file');
+          function* placement() { a[stable](); yield null; }
+          const id = await gengaAddAudioFile(new File([a._bytes], a._name), a.frame == null ? 1 : int(a.frame, 'frame'), a.track || 0, a[stable] ? placement() : undefined);
+          need(id, 'audio decode/add failed');
+          return { id };
+        },
+        'audio.move'(a) {
+          const c = clipOf(a.id);
+          const frame = a.frame == null ? c.startFrame : int(a.frame, 'frame'), want = a.track == null ? (c.track || 0) : int(a.track, 'track', 0);
+          const gt = genga(), track = gengaAudioLandingTrack(gt, c.id, want, frame, c.durationSec, gengaAudioLaneCount(gt));
+          runCommand('音声移動', p => { const x = p.gengaTimeline.audioClips.find(y => String(y.id) === String(c.id)); x.startFrame = frame; x.track = track; });
+          return { startFrame: frame, track };
+        },
+        'audio.volume'(a) { clipOf(a.id); setGengaAudioClipVolume(a.id, Number(a.volume)); },
+        'audio.delete'(a) { clipOf(a.id); gengaRunAudioClipDeleteCommand(a.id); },
+        // ## SECTION: AI operations, dialogue
+        'dialogue.add'(a) {
+          const gt = genga(), from = int(a.from, 'from'), to = a.to == null ? from + gengaDialogueNeedLen(a.text || '') - 1 : int(a.to, 'to');
+          need(to >= from, 'to < from');
+          if (a.clipId) clipOf(a.clipId);
+          const id = newGengaDialogueId(), lane = a.lane == null ? gengaDialogueFreeLane(gt.dialogue.entries, from, to, null, 0) : int(a.lane, 'lane', 0);
+          runCommand('セリフ追加', p => {
+            const x = { id, lane, from, to, speaker: String(a.speaker || ''), text: gengaDialogueCleanText(String(a.text || '')) };
+            if (a.clipId) x.audioClipId = String(a.clipId);
+            p.gengaTimeline.dialogue.entries.push(x);
+          });
+          return { id };
+        },
+        'dialogue.fromClips'(a) { genga(); (a.clipIds || []).forEach(clipOf); gengaCreateDialogueFromClips(a.clipIds.map(String), a.lane || 0); },
+        'dialogue.set'(a) {
+          const e = entryOf(a.id);
+          if(a.from!=null||a.to!=null) need(!e.audioClipId && (a.from??e.from)<=(a.to??e.to),'음성 연결과 대사 범위를 확인하세요.');
+          if (a.text != null) gengaCommitDialogueText(e.id, gengaDialogueCleanText(String(a.text)));
+          if (a.speaker != null || a.from != null || a.to != null) runCommand(a.from == null && a.to == null ? 'セリフ話者変更' : 'セリフ長さ', p => {
+            const x = gengaDialogueFind(p, e.id);
+            if (a.speaker != null) x.speaker = String(a.speaker);
+            if (!x.audioClipId && (a.from != null || a.to != null)) { x.from = a.from == null ? x.from : int(a.from, 'from'); x.to = a.to == null ? x.to : int(a.to, 'to'); delete x.chars; }
+          });
+        },
+        'dialogue.link'(a) { entryOf(a.id); clipOf(a.clipId); runCommand('Link dialogue to audio', p => { gengaDialogueFind(p, a.id).audioClipId = String(a.clipId); }); },
+        'dialogue.unlink'(a) { entryOf(a.id); gengaUnlinkDialogueEntry(a.id); },
+        'dialogue.pair'(a) { entryOf(a.id); if (a.layerId) layerOf(a.layerId); gengaDialogueSetPairCel(a.id, a.layerId ? String(a.layerId) : ''); },
+        'dialogue.delete'(a) { entryOf(a.id); gengaDeleteDialogueEntry(a.id); },
+        'guide.persp'(a) {
+          const host=perspGuideHost(state.project), f=perspGuideFrame(), limits=PERSP_GUIDE_LIMITS;
+          need(host,'퍼스 가이드를 둘 컷을 확인하세요.');
+          need(!state.paint.perspGuide.draft,'퍼스 가이드 조작을 먼저 마치세요.');
+          const ux=x=>(x-f.x-f.w/2)/f.w, uy=y=>(y-f.y-f.h/2)/f.w, shape=['lens','bend','yaw','pitch','roll','x','y','size','eye'];
+          const given=shape.filter(k=>a[k]!=null);
+          need(given.every(k=>Number.isFinite(a[k])),'퍼스 가이드 수치를 확인하세요.');
+          for(const k of ['lens','bend','yaw','pitch','roll']) need(a[k]==null||a[k]>=limits[k][0]&&a[k]<=limits[k][1],k+' 범위는 '+limits[k].join('~')+'입니다.');
+          need(a.size==null||a.size/f.w>=limits.size[0]&&a.size/f.w<=limits.size[1],'size 범위는 '+limits.size.map(v=>Math.round(v*f.w)).join('~')+'px입니다.');
+          need(a.eye==null||a.pitch==null,'eye와 pitch 중 하나만 지정하세요.');
+          need([a.on,a.eyeLock,a.snap].every(v=>v==null||typeof v==='boolean')&&!(a.on===false&&a.snap),'켜기·끄기 값을 확인하세요.');
+          need(a.parts==null||Array.isArray(a.parts)&&a.parts.every(v=>PERSP_GUIDE_PARTS.includes(v)),'parts는 '+PERSP_GUIDE_PARTS.join(', ')+'입니다.');
+          need(a.action==null||['reset','corner'].includes(a.action),'action은 reset 또는 corner입니다.');
+          const read=perspGuideCurrent(), base=read||normalizePerspGuide(perspGuideDefault());
+          if(given.length||a.action||[a.on,a.eyeLock,a.parts].some(v=>v!=null)) {
+            let next=a.action==='reset'?{...perspGuideDefault(),eyeLock:base.eyeLock,parts:base.parts}:{...base};
+            if(a.action==='corner') {
+              const corner=i=>Number.isInteger(i)&&i>=0&&i<8, keep=a.keep||[];
+              need(corner(a.index)&&given.length===2&&a.x!=null&&a.y!=null&&Array.isArray(keep)&&keep.every(corner),'꼭짓점 번호 0~7과 옮길 x, y만 지정하세요.');
+              const from=perspGuideCorners(base)[a.index], to={x:ux(a.x),y:uy(a.y)};
+              need(from,'화면 밖의 꼭짓점입니다.');
+              let last=null;
+              for(let i=1;i<=24;i++) last=perspGuideDragCorner(base,a.index,{x:from.x+(to.x-from.x)*i/24,y:from.y+(to.y-from.y)*i/24},keep,last);
+              next=last;
+            } else {
+              for(const k of ['lens','bend','yaw','roll']) if(a[k]!=null) next[k]=a[k];
+              if(a.x!=null) next.x=ux(a.x);
+              if(a.y!=null) next.y=uy(a.y);
+              if(a.size!=null) next.size=a.size/f.w;
+              if(a.eye!=null) next.eye=uy(a.eye)*Math.cos(next.roll*Math.PI/180);
+              if(a.pitch!=null) next.eye=perspGuideEyeAt(next,a.pitch);
+              need(Math.abs(normalizePerspGuide(next).eye-next.eye)<1e-6,'아이레벨이 만들 수 있는 앵글을 벗어납니다.');
+            }
+            next.hidden=a.on===false;
+            if(a.eyeLock!=null) next.eyeLock=a.eyeLock;
+            if(a.parts) next.parts=a.parts;
+            perspGuideCommit(next);
+          }
+          if(a.snap!=null&&state.paint.perspGuide.snap!==a.snap) togglePerspGuideSnap();
+          const guide=perspGuideCurrent(), out={cutId:state.project.kind==='genga'?undefined:host.id,on:!!guide&&!guide.hidden,snap:state.paint.perspGuide.snap};
+          if(!guide) return out;
+          const px=q=>q?[round2(q.x*f.w+f.x+f.w/2),round2(q.y*f.w+f.y+f.h/2)]:null;
+          const scene=perspGuideScene(guide), eye=perspGuideEyeLine(guide,scene);
+          const vanish=scene.axes.map(v=>px(scene.project(v[2]<0?v.map(n=>-n):v)));
+          return {...out,lens:round2(guide.lens),bend:round2(guide.bend),yaw:round2(guide.yaw),pitch:round2(perspGuidePitch(guide)),roll:round2(guide.roll),
+            center:px(guide),size:round2(guide.size*f.w),eyeLock:!!guide.eyeLock,parts:guide.parts,eyeLine:[px(eye.left),px(eye.right)],
+            vanish:{width:vanish[0],height:vanish[1],depth:vanish[2]},corners:scene.corners.map(c=>px(scene.project(c)))};
+        },
+        'model3d.list'() {
+          return {items:model3dItems().map(m=>({id:m.id,name:m.name,stickers:model3dStickerItems(m.id).length,layers:model3dLayersOf(state.project,m.id).map(l=>l.id)}))};
+        },
+        async 'model3d.add'(a) {
+          need(a._bytes,'model3d.add에는 file이 필요합니다.');
+          checkModelView(a);
+          return placeModel(await model3dStoreFile(new File([a._bytes],a._name)),a);
+        },
+        'model3d.place'(a) { checkModelView(a); return placeModel(modelOf(a.id),a); },
+        async 'model3d.view'(a) {
+          checkModelView(a);
+          const project=state.project, link=modelLayer(a.layerId), item=modelOf(link.ref), entry=await model3dReady(item);
+          need(state.project===project&&modelLayer(a.layerId).ref===item.id,'레이어가 바뀌었습니다.');
+          const aim=aimModel(entry,modelLayer(a.layerId).view,a);
+          if(MODEL_VIEW.some(k=>a[k]!=null)) {
+            a[stable]?.();
+            unlockedModel(a.layerId);
+            model3dBakeLayers(entry,'view',[{id:String(a.layerId),view:normalizeModel3dView(aim.view)}]);
+          }
+          return {layerId:String(a.layerId),model:item.id,...aim.read()};
+        },
+        'model3d.toDrawing'(a) {
+          modelLayer(a.layerId);
+          unlockedModel(a.layerId);
+          model3dLayerToDrawing(a.layerId);
+          need(!model3dLayerLink(state.project,a.layerId),'그림으로 바꾸지 못했습니다.');
+        },
+        async 'model3d.stick'(a) {
+          const project=state.project, host=model3dStickHost(project,a.layerId);
+          need(host,'같은 타임라인이나 컷에 3D 레이어가 있는 보통 레이어를 지정하세요.');
+          const item=modelOf(host.ref), count=model3dStickerItems(item.id).length;
+          await model3dStickLayer(a.layerId);
+          need(state.project===project&&model3dStickerItems(item.id).length===count+1,'붙이지 못했습니다. 표시 프레임에 그림이 있는지 확인하세요.');
+          return {model:item.id,stickers:count+1};
+        },
+        async 'model3d.peel'(a) {
+          const item=modelOf(a.id), count=model3dStickerItems(item.id).length;
+          need(count,'붙인 그림이 없습니다.');
+          await model3dPeelSticker(item.id);
+          return {model:item.id,stickers:model3dStickerItems(item.id).length};
+        },
+        // ## SECTION: AI operations, timeline
+        'layer.add'(a) {
+          const existing = new Set(genga().layers.map(l => l.id));
+          addGengaLayerOfKind(a.prefix || (a.vector ? 'V' : 'A'), !!a.vector);
+          const id = state.genga.selectedLayerId;
+          need(id && !existing.has(id), '레이어가 추가되지 않았습니다.');
+          if (a.name != null && id) runCommand('原画レイヤー名変更', p => { p.gengaTimeline.layers.find(l => String(l.id) === String(id)).name = String(a.name); });
+          return { id };
+        },
+        'layer.rename'(a) { layerOf(a.id); runCommand('原画レイヤー名変更', p => { p.gengaTimeline.layers.find(l => String(l.id) === String(a.id)).name = String(a.name); }); },
+        'layer.delete'(a) {
+          const ids = (a.ids || [a.id]).map(String);
+          ids.forEach(layerOf);
+          const otherCuts = gengaLayersDrawnInOtherCuts(state.project, ids);
+          deleteGengaLayers(ids, true);
+          return { otherCuts };
+        },
+        'layer.lock'(a) { const L = layerOf(a.id); if (!!L.locked !== !!a.locked) toggleGengaLayerLock(L.id); },
+        'exposure.add'(a) {
+          const L = layerOf(a.layerId); timingUnlocked(L);
+          const f = int(a.frame, 'frame'), before = new Set((L.exposures || []).map(e => e.id));
+          need(!a.before || a.value == null, 'before adds a blank exposure and takes no value');
+          if (a.value == null) gengaAddExposures([{ layerId: L.id, frame: f }], a.before ? 'before' : 'after'); else gengaCreateExposureForValue(L.id, f, String(a.value));
+          const made = (layerOf(L.id).exposures || []).find(e => !before.has(e.id));
+          need(made, 'no exposure added (frame occupied?)');
+          return { id: made.id, start: made.startFrame };
+        },
+        'exposure.value'(a) {
+          const L = layerOf(a.layerId), e = expOf(L, a.expId); unlocked(L);
+          need(!gengaSerifuSectionOf(L, e), 'exposure is in a serifu section');
+          const value = gengaValueKey(a.value);
+          if (value === null) gengaUnlinkExposureCel(L.id, e.id);
+          else {
+            const set = gengaCelSetPlan(L, e, value);
+            need(!set?.error, set?.error);
+            need(!set?.confirm || a.choice === 'theirs', '기존 세트를 쓰려면 choice에 theirs를 지정하세요.');
+            runCommand('原画セル指定', p => set ? gengaApplyCelSet(set) : gengaApplyCelAssign(p, L.id, e.id, value, a.choice));
+          }
+        },
+        'exposure.hold'(a) { const L = layerOf(a.layerId), e = expOf(L, a.expId); timingUnlocked(L); gengaCommitExposureHoldWithRipple(L.id, e.id, e.startFrame, int(a.hold, 'hold'), e.holdFrames); },
+        'exposure.douga'(a) {
+          const L = layerOf(a.layerId), e = expOf(L, a.expId); timingUnlocked(L);
+          const rel = int(a.frame, 'frame') - e.startFrame, on = a.on !== false;
+          need(rel >= 1 && rel < e.holdFrames, 'frame outside the koma hold');
+          need(!on || gengaDougaMarkCanPlace(L, e, rel), 'cannot place a douga mark at ' + a.frame);
+          gengaToggleDougaMark(L.id, e.id, rel, on);
+        },
+        'exposure.delete'(a) { const L = layerOf(a.layerId); expOf(L, a.expId); timingUnlocked(L); deleteGengaExposure(L.id, a.expId); },
+        'mark.set'(a) { genga(); if (a.clear) { setGengaMark('clear'); return; } if (a.in != null) setGengaMark('in', int(a.in, 'in')); if (a.out != null) setGengaMark('out', int(a.out, 'out')); },
+        'camera.key'(a) { genga(); const r = {}; ['x', 'y', 'w', 'h', 'rotation'].forEach(k => { if (a[k] != null) { r[k] = Number(a[k]); need(Number.isFinite(r[k]), 'bad ' + k); } }); gengaSetCameraKeyframe(int(a.frame, 'frame'), r); },
+        'timeline.duration'(a) {
+          const gt = genga(), n = int(a.frames, 'frames');
+          runCommand('原画プロジェクト設定', p => { const g = p.gengaTimeline; if (n < (Number(g.durationFrames) || 1)) g.layers.forEach(l => { delete l.tvppRange; }); g.durationFrames = n; });
+          return { totalFrames: gtOf().totalFrames, note: gt.totalFrames > n ? 'content longer than duration' : undefined };
+        },
+        // ## SECTION: AI operations, conte
+        'conte.cut.add'(a) {
+          const p = conte(), before = new Set((p.cuts || []).map(c => c.id));
+          runCommand('Create cut', q => insertDefaultFirstConteCut(q));
+          const cut = state.project.cuts.find(c => !before.has(c.id));
+          need(cut, 'cut not added');
+          OPS['conte.cut.set'](Object.assign({}, a, { id: cut.id }));
+          return { id: cut.id };
+        },
+        'conte.cut.set'(a) {
+          const p = conte(), c = (p.cuts || []).find(x => x.id === a.id); need(c, 'no cut ' + a.id);
+          if (a.action != null || a.cutNo != null) runCommand(a.action == null ? 'Edit cut number' : 'Edit cut actionText', q => {
+            const x = q.cuts.find(y => y.id === a.id);
+            if (a.action != null) x.actionText = String(a.action);
+            if (a.cutNo != null) x.cutNo = String(a.cutNo);
+          });
+          if (a.frames != null) runCommand('Edit cut time', q => updateCutDurationFrames(q, a.id, int(a.frames, 'frames')));
+        },
+        'conte.dialog.add'(a) {
+          const p = conte(), c = (p.cuts || []).find(x => x.id === a.cutId); need(c, 'no cut ' + a.cutId);
+          const id = newDialogBlockId(p);
+          runCommand('Add dialog block', q => {
+            const cut = q.cuts.find(x => x.id === a.cutId), blocks = materializeDialogBlocks(q, cut);
+            blocks.push(normalizeDialogBlock({ id, kind: 'dialog' }));
+            applyDialogBlockEdit(q, blocks[blocks.length - 1], String(a.body || ''), String(a.speaker || ''), String(a.suffix || '').trim());
+            deriveDialogueTextFromBlocks(cut);
+          }, { skipMemo: true, skipSource: true });
+          return { id };
+        },
+        'conte.dialog.set'(a) {
+          const p = conte(), hit = findDialogBlockAnywhere(p, a.id); need(hit && hit.cut && !dialogueGroupForBlock(p, hit.block), 'no ungrouped cut dialogue block ' + a.id);
+          runCommand('Edit complete dialogue', q => {
+            const h = findDialogBlockAnywhere(q, a.id), block = materializeDialogBlocks(q, h.cut).find(b => b.id === a.id);
+            applyDialogBlockEdit(q, block, a.body == null ? block.body : String(a.body), a.speaker == null ? block.speaker : String(a.speaker), a.suffix == null ? (block.suffix || '') : String(a.suffix).trim());
+            deriveDialogueTextFromBlocks(h.cut);
+          }, { skipMemo: true, skipSource: true });
+        },
+        async 'conte.dialog.delete'(a) {
+          const p = conte(), hit = findDialogBlockAnywhere(p, a.id); need(hit && hit.cut && !dialogueGroupForBlock(p, hit.block), 'no ungrouped cut dialogue block ' + a.id);
+          await deleteDialogBlock(hit.cut.id, a.id);
+        }
+      };
+
+      function ids() {
+        const p = state.project, out = {};
+        if (p && p.kind === 'genga' && p.gengaTimeline) {
+          const g = p.gengaTimeline;
+          out.layer = g.layers.map(l => l.id);
+          out.exposure = [].concat(...g.layers.map(l => (l.exposures || []).map(e => l.id + ':' + e.id)));
+          out.dialogue = g.dialogue.entries.map(e => e.id);
+          out.audio = (g.audioClips || []).map(c => c.id);
+        } else if (p) out.cut = (p.cuts || []).map(c => c.id);
+        return out;
+      }
+      function diff(a, b) {
+        const created = {}, removed = {};
+        Object.keys(Object.assign({}, a, b)).forEach(k => {
+          const A = new Set(a[k] || []), B = new Set(b[k] || []);
+          const c = [...B].filter(x => !A.has(x)), r = [...A].filter(x => !B.has(x));
+          if (c.length) created[k] = c.length > 50 ? { count: c.length } : c;
+          if (r.length) removed[k] = r.length > 50 ? { count: r.length } : r;
+        });
+        return { created, removed };
+      }
+      const top = () => state.undoStack && state.undoStack[state.undoStack.length - 1];
+
+      globalThis.__moartAgent = {
+        names: Object.keys(OPS),
+        notes: {
+          'layers.move': 'Moves every listed layer in one Undo step and ignores the all/group transform scope of the panel.',
+          'lipsync.section': 'Lip sync stops at the first drawing change on the body layer. The douga marks of that section carry the 中セリフ notes.',
+          'lipsync.naka': 'Lists the 中セリフ notes of each layer as frame:mouth. manual lists explicit overrides, including なし; the rest are automatic.',
+          'lipsync.nakaSet': 'Sets 中セリフ on a frame with a douga mark. mouth is a mouth ID or label. auto or null restores the automatic placement, none or an empty string means なし.',
+          'lipsync.align': 'spread reports a draft that merges phrases or fits the whole line into one run when the counts differ.',
+          'lipsync.applyAligner': 'Imports moart-fa-chars/1 at the project fps in one Undo step. Entries match by unique id and unchanged text, and manual positions stay unless force is true. flagged reports moved or out-of-range positions, changed entry bounds, aligner warnings and gaps.',
+          'exposure.douga': 'Sets the 動画(中割) mark at an absolute frame inside the exposure. on defaults to true.',
+          'douga.info': 'Reports what each ・ layer shows at the frame.',
+          'douga.render': 'Writes camera-view PNGs. The isolated session also takes frames. dougaFill defaults to true and width to 960.',
+          'douga.sil': 'Coordinates are paper px. Lasso shapes edit the final mask in drawing order.',
+          'douga.sil.pairs': 'Lists the symbols each part of the key drawings pairs under: explicit tags first, the automatic chain for the rest.',
+          'douga.sil.tag': 'Parts with the same number pair across key drawings. tag with at [x, y] numbers the part under that point; remove true drops the tag.',
+          'export.layers': 'Any cel that cannot be drawn fails the whole export. __ in a file name stands for a folder.',
+          'audio.move': 'An overlap goes to the nearest free track, or to a new one.',
+          'guide.persp': 'Only reads without arguments. x and y (cube center, or the target of action corner), size and eye (eye level at the center line of the frame) are paper px. pitch above 0 looks up. action corner drags corner index to x, y while the corners in keep hold. A null vanishing point means that axis is almost parallel to the picture.',
+          'model3d': 'yaw, pitch and roll are degrees around the pivot, and pitch above 0 looks up. zoom multiplies the current size. x and y put the pivot on that paper px. fit returns to the whole model. Outputs leave 3D layers out.',
+          'conte.dialog': 'Works on a dialogue block of one cut. Blocks grouped over cuts need the confirmation in the app.'
+        },
+        uploads: {
+          'project.open': {ext:/\.moart$/i, mb:512},
+          'audio.add': {ext:/\.(wav|mp3|ogg|m4a|aac|flac|opus|webm|mp4|mov)$/i, mb:128},
+          'lipsync.applyAligner': {ext:/\.json$/i, mb:4},
+          'model3d.add': {ext:/\.(glb|gltf|fbx|obj)$/i, mb:256}
+        },
+        liveFields: {
+          'audio.add':'file frame track', 'lipsync.applyAligner':'file entries force',
+          'guide.persp':'action on lens bend yaw pitch roll x y size eye eyeLock parts snap index keep',
+          'model3d.list':'', 'model3d.add':'file lens yaw pitch roll zoom x y edges cull', 'model3d.place':'id lens yaw pitch roll zoom x y edges cull',
+          'model3d.view':'layerId fit lens yaw pitch roll zoom x y edges cull',
+          'model3d.toDrawing':'layerId', 'model3d.stick':'layerId', 'model3d.peel':'id',
+          'douga.sil.edit':'layerId frame pts mode r shape coords',
+          'export.layers':'format whiteBg padding paper sheet camera frameTicks',
+          'layers.move':'layerIds frame dx dy',
+          'conte.overlap':'id cutId',
+          'brush.settings':'name settings color',
+          'timeline.links':'id', 'timeline.select':'layerIds cells',
+          'conte.group':'id action body speaker suffix', 'conte.select':'id layerIds',
+          history:'action', 'layer.group':'action layerIds name', 'douga.view':'dougaFill debug r',
+          'timeline.range':'layerId start end action id', 'timeline.repeat':'layerId frame on',
+          'douga.render':'frame width dougaFill', 'douga.sil.png':'layerId frame', 'douga.sil.render':'layerId frame',
+          'export.dialogueJson':'', 'export.sheetMemoPng':'page', 'lipsync.dump':'entries',
+          'dialogue.fromClips':'clipIds lane', 'sheet.celRepeat':'column keys end omit', 'sheet.shootingMemo':'title note',
+          'lipsync.timing':'id offsets clear', 'lipsync.release':'layerId sectionId',
+          'conte.keys':'id track layerId frame action to x y scale rotation rot tx ty opacity blur interp',
+          'layer.settings':'id action v on', 'selection.lasso':'layerId frame pts', 'selection.invert':'layerId frame',
+          'conte.view':'rotation zoom flipX flipY reset',
+          'draw.pen':'layerId frame points color at scale',
+          'conte.detail':'id index', 'conte.panel':'id action frames', 'conte.paper':'id action count frame clear',
+          'conte.scope':'scope', 'conte.target':'frames', 'conte.dialog.add':'cutId body speaker suffix',
+          'conte.dialog.set':'id body speaker suffix', 'conte.dialog.move':'id cutId', 'conte.dialog.delete':'id',
+          'audio.move':'id frame track', 'audio.volume':'id volume', 'audio.delete':'id',
+          'project.summary':'limit', 'timeline.edit':'id action name frames index', 'exposure.place':'layerId expId to copy',
+          'exposure.value':'layerId expId value choice', 'douga.tsume':'layerId expId x y scale shown ratios clear all',
+          'dialogue.add':'text speaker from to lane clipId', 'dialogue.set':'id text speaker from to',
+          'dialogue.link':'id clipId', 'dialogue.unlink':'id', 'dialogue.pair':'id layerId', 'dialogue.delete':'id',
+          'lipsync.sections':'', 'lipsync.section':'layerId start end from to cover bodyLayerId',
+          'lipsync.body':'layerId sectionId bodyLayerId', 'lipsync.naka':'', 'lipsync.nakaSet':'layerId frame mouth',
+          'lipsync.align':'entries force', 'lipsync.check':'entries', 'lipsync.bake':'entries',
+          'douga.info':'layerId frame', 'douga.sil.get':'layerId frame', 'douga.sil.suggest':'layerId frame',
+          'douga.sil.pairs':'layerId frame', 'douga.sil.brush':'layerId frame pts mode r coords', 'douga.sil.lasso':'layerId frame pts mode coords',
+          'douga.sil.tag':'layerId frame tag at remove coords', 'douga.sil.paper':'layerId frame rgb tol', 'douga.sil.clear':'layerId frame',
+          'keys.list':'track layerId start limit', 'keys.move':'track layerId frame to', 'keys.delete':'track layerId frame',
+          'keys.curve':'track layerId frame interp curve', 'fx.key':'layerId track frame x y rot scale v',
+          'fx.origin':'layerId x y', 'camera.patch':'frame x y w h rotation',
+          'draw.strokes': 'layerId frame strokes at scale', 'draw.text': 'layerId frame text font size x y',
+          'canvas.view': 'zoom rotation x y flipX flipY reset',
+          'draw.stroke': 'layerId frame size color points at scale', 'selection.rect': 'layerId frame x y w h',
+          'selection.transform': 'layerId frame dx dy scale rotation', 'selection.clear': 'layerId frame',
+          'chrome.inspect': '', 'chrome.look': '', 'chrome.view': 'id',
+          'project.save': '', 'project.open': 'file', 'export.image': 'paper alpha format',
+          'export.gif': 'width loop dougaFill', 'export.video': 'width fps audio dougaFill lipsync', 'export.conteVideo': 'fps subtitle media cutInfo start end',
+          'export.sheetPng': 'scale', 'export.sheetJson': '', 'export.tvpp': '', 'export.clip': '', 'export.pdf': '',
+          info: '', 'frame.set': 'frame', 'layer.select': 'id', 'layer.add': 'name vector prefix',
+          'layer.rename': 'id name', 'layer.lock': 'id locked', 'layer.delete': 'id',
+          exposures: 'layerId limit', 'exposure.add': 'layerId frame value before', 'exposure.hold': 'layerId expId hold',
+          'exposure.delete': 'layerId expId', 'exposure.douga': 'layerId expId frame on',
+          'timeline.duration': 'frames', 'mark.set': 'in out clear', 'camera.key': 'frame x y w h rotation',
+          'conte.cut.add': 'action cutNo frames', 'conte.cut.set': 'id action cutNo frames'
+        },
+        async run(op, live = false, check) {
+          const fn = typeof op?.op==='string' && Object.hasOwn(OPS,op.op) && OPS[op.op];
+          if (!fn) return { op: op && op.op, ok: false, error: 'unknown op' };
+          const alert0 = window.alert;
+          if (!live) window.alert = msg => { throw new Error('alert: ' + msg); };
+          const skipIds=op.op.startsWith('draw.')||['brush.settings','layers.move','timeline.select','timeline.links',
+            'conte.select','conte.overlap','conte.detail'].includes(op.op);
+          const t0=top(), i0=skipIds?null:ids();
+          try {
+            if (live) {
+              if(op.op==='dialogue.fromClips') need(Array.isArray(op.clipIds)&&op.clipIds.length>=1&&new Set(op.clipIds).size===op.clipIds.length,'음성 ID를 확인하세요.');
+              if(op.op==='douga.render'||op.op.startsWith('douga.sil.')) keyFrame(op.frame);
+              if(op.op==='audio.volume') need(Number.isFinite(op.volume)&&op.volume>=0&&op.volume<=2,'음량은 0~2입니다.');
+              if(op.op==='audio.move') need(Number.isInteger(op.track??0)&&(op.track!=null||op.frame!=null),'오디오 위치를 확인하세요.');
+              if(op.op==='dialogue.pair') need(op.layerId,'연결할 레이어가 필요합니다.');
+              if(op.op==='exposure.value') need(op.value && ['mine','theirs'].includes(op.choice),'셀 값과 충돌 처리 방법을 지정하세요.');
+              if(op.op==='exposure.place') need(!state.genga.sel&&!state.genga.transformBox,'선택을 먼저 마쳐 주세요.');
+              if(op.op==='conte.dialog.set') need([op.body,op.speaker,op.suffix].some(v=>v!=null),'수정할 대사가 필요합니다.');
+              if(op.op==='timeline.edit'||op.op==='lipsync.section') need([op.frames,op.end,op.to].every(v=>v==null||v<=9999),'작업 범위를 확인하세요.');
+            }
+            if (live && ['lipsync.align','lipsync.bake','lipsync.check','lipsync.dump','lipsync.applyAligner'].includes(op.op)) {
+              need(Array.isArray(op.entries)&&op.entries.length===1,'대사 ID 한 개를 지정하세요.');
+              entryOf(op.entries[0]);
+            }
+            const result = await fn(check?{...op,[stable]:check}:op);
+            const d = i0 ? diff(i0, ids()) : {created:{},removed:{}};
+            return Object.assign({ op: op.op, ok: true, changed: top() !== t0 }, Object.keys(d.created).length ? { created: d.created } : {}, Object.keys(d.removed).length ? { removed: d.removed } : {}, result === undefined ? {} : { result });
+          } catch (e) {
+            return { op: op.op, ok: false, changed: top() !== t0, error: String(e && e.message || e).split('\n')[0] };
+          } finally { if (!live) window.alert = alert0; }
+        }
+      };
+    })();
   </script>
 </body>
 </html>
