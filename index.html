@@ -34,7 +34,7 @@
     name="viewport"
     content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
   />
-  <title>MoArt ver4097</title>
+  <title>MoArt ver4098</title>
 
   <script id="moart-dropbox-callback">
     (function () {
@@ -27583,6 +27583,7 @@ tmxls94@gmail.com · https://github.com/moaang/moart</div>
 
     // ## SECTION: Release notes
     const UPDATE_LOG = [
+      { ver: 4098, items: [{ja: "原画の「線幅を維持」で、同じセルを繰り返し拡大・縮小するときの待ち時間を短くしました。", ko: "원화에서 ‘선 굵기 유지’를 켜고 같은 셀을 반복해서 확대·축소할 때 대기 시간을 줄였습니다.", en: "Reduced the delay when repeatedly resizing a cel with Preserve line width enabled.", zh: "在原画中启用「保持线宽」后，反复缩放同一张画的等待时间缩短了。"}] },
       { ver: 4097, items: [{ja: "CLIP・TVPaintファイルの読み込みと、セリフから口の形を決める内部処理を整理しました。結果と使い方は変わりません。", ko: "CLIP·TVPaint 파일을 읽는 처리와 대사에서 입 모양을 정하는 내부 처리를 정리했습니다. 결과와 사용법은 그대로입니다.", en: "Tidied the internals that read CLIP and TVPaint files and choose mouth shapes from dialogue. Results and use are unchanged.", zh: "整理了读取 CLIP、TVPaint 文件以及根据台词决定口型的内部处理。结果和用法不变。"}] },
       { ver: 4096, items: [{ja: "原画の「線幅を維持」で、セルを初めて変形するときの待ち時間を短くしました。", ko: "원화에서 ‘선 굵기 유지’를 켜고 셀을 처음 변형할 때 대기 시간을 줄였습니다.", en: "Reduced the initial delay when transforming a cel with Preserve line width enabled.", zh: "在原画中启用「保持线宽」后，首次变形的等待时间缩短了。"}] },
       { ver: 4095, items: [{ja: "シートのBOOK名札を描く内部処理を整理しました。見た目と使い方は変わりません。", ko: "시트의 BOOK 이름표를 그리는 내부 처리를 정리했습니다. 모양과 사용법은 그대로입니다.", en: "Tidied the internals that draw BOOK name tags on timesheets. Their look and use are unchanged.", zh: "整理了绘制时间表BOOK名签的内部处理。外观和用法不变。"}] },
@@ -114003,8 +114004,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       finally { target.restore(); }
     }
     const compositeSurfacePool = [];
-    function compositeSurface(target, rect) {
-      const canvas = compositeSurfacePool.pop() || document.createElement('canvas'), ctx = canvas.getContext('2d'), { width, height } = target.canvas;
+    function compositeSurface(target, rect, { width, height } = target.canvas) {
+      const canvas = compositeSurfacePool.pop() || document.createElement('canvas'), ctx = canvas.getContext('2d');
       if (canvas.width !== width) canvas.width = width;
       if (canvas.height !== height) canvas.height = height;
       ctx.save();
@@ -114014,7 +114015,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         ctx.clip();
       }
       ctx.clearRect(0, 0, width, height);
-      ctx.setTransform(target.getTransform());
+      if (target) ctx.setTransform(target.getTransform());
       return ctx;
     }
     function compositeSurfaceRelease(ctx) {
@@ -135845,9 +135846,15 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       };
       const drawContent = function(target, { layer: l, sample }) {
         const live = sess && String(l.id) === String(sess.layerId) ? sess.canvas
-          : stampWork && String(l.id) === stamp.layerId ? stampWork
-            : !output && gengaSelLiftedOn(l, frame) ? gengaSelCompositeFrom(state.genga.sel) : null;
+          : stampWork && String(l.id) === stamp.layerId ? stampWork : null;
         if (live) { target.drawImage(live, 0, 0, pw, ph); return; }
+        if (!output && gengaSelLiftedOn(l, frame)) {
+          const sel = state.genga.sel;
+          const scratch = sel.base ? null : compositeSurface(null, null, { width: sel.patchCrop.pw, height: sel.patchCrop.ph });
+          try { target.drawImage(gengaSelCompositeFrom(sel, false, scratch?.canvas), 0, 0, pw, ph); }
+          finally { if (scratch) compositeSurfaceRelease(scratch); }
+          return;
+        }
         const { exp: e, tween: k, drawing: dr } = sample;
         if (sample.span) {
           const sil = gengaDougaSilhouetteFor(l, e, k, pw, ph, onReady, preparation?.images, preparation?.silhouettes, undefined, sample);
@@ -144758,17 +144765,16 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
             }
           }
         }
-        return out;
       }
 
-      function regionStorage(size) {
-        const n = Math.min(size, 440000), b = () => new Int32Array(n);
-        return { l: b(), h: b(), root: b(), id: b(), next: b(), map: new Uint16Array(size) };
-      }
-
-      function labelRegions(m, S, W, H) {
-        const size = W * H;
-        const { l, h, root, id, next, map } = S;
+      let runs;
+      function labelRegions(m, map, W, H) {
+        const size = W * H, limit = Math.min(size, 440000);
+        if (!runs || runs.root.length < limit) {
+          const start = new Int32Array(limit + 1);
+          runs = { start, root: new Int32Array(limit), next: new Int32Array(limit) };
+        }
+        const { start, root, next } = runs;
         let n = 0, last = 0;
         const packed = new Uint32Array(m.buffer, m.byteOffset, size >> 2);
         function up(a) {
@@ -144786,57 +144792,55 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
               if (!(a & 3)) while (a + 4 <= end && packed[a >> 2] === 0) a += 4;
             }
             while (a < end && m[a] === v) a++;
-            l[j] = first;
-            h[j] = a;
+            start[j] = first;
             root[j] = j;
             const lo = first - W - v, hi = a - W + v;
-            while (p < b && h[p] <= lo) p++;
-            for (let t = p; t < b && l[t] < hi; t++) if (m[l[t]] === v) {
+            while (p < b && start[p + 1] <= lo) p++;
+            for (let t = p; t < b && start[t] < hi; t++) if (m[start[t]] === v) {
               const u = up(t), z = up(j);
               if (u !== z) root[Math.max(u, z)] = Math.min(u, z);
             }
           }
           last = b;
         }
+        start[n] = size;
         const first = [], count = [], fg = [], lines = [];
         for (let i = 0; i < n; i++) {
-          const j = up(i);
-          if (j === i) {
-            const k = id[j] = count.length;
+          const begin = start[i], end = start[i + 1];
+          const k = root[i] === i ? count.length : map[start[root[i]]];
+          if (k === count.length) {
+            if (k >= 8192) throw GENGA_LINE_LIMIT;
             count.push(0);
             first.push(-1);
-            fg.push(m[l[i]]);
+            fg.push(m[begin]);
             if (k && fg[k]) lines.push(k);
           }
-          const k = id[j];
-          count[k] += h[i] - l[i];
+          count[k] += end - begin;
           next[i] = first[k];
           first[k] = i;
-          const finish = h[i];
-          let u = l[i];
-          if (finish - u >= 36) map.fill(k, u, finish);
-          else while (u < finish) map[u++] = k;
+          if (end - begin >= 36) map.fill(k, begin, end);
+          else for (let t = begin; t < end; t++) map[t] = k;
         }
-        if (count.length > 8192 || fg[0]) throw GENGA_LINE_LIMIT;
-        return { first, count, fg, lines, next, l, h, map };
+        if (fg[0]) throw GENGA_LINE_LIMIT;
+        return { first, count, fg, lines, next, start, map, n };
       }
 
       function sampleRegion(A, k, cap) {
         const pts = [], step = Math.max(1, Math.ceil(A.count[k] / cap));
         let skip = step >> 1;
         for (let q = A.first[k]; q >= 0; q = A.next[q]) {
-          let i = A.l[q] + skip;
-          for (; i < A.h[q]; i += step) pts.push(i);
-          skip = i - A.h[q];
+          let i = A.start[q] + skip;
+          for (; i < A.start[q + 1]; i += step) pts.push(i);
+          skip = i - A.start[q + 1];
         }
         return pts;
       }
 
-      function matchRegions(p, Y) {
-        const X = p.geo, used = [], mapped = [], vote = [], best = [], pairs = [], miss = [], extra = [], low = [];
+      function matchRegions(Y) {
+        const X = geo, used = [], mapped = [], vote = [], best = [], pairs = [], miss = [], extra = [], low = [];
         const bins = new Uint16Array(Y.count.length), seen = [];
         for (let k = 1; k < X.count.length; k++) {
-          const v = X.fg[k], fp = p.footprints[k];
+          const v = X.fg[k], fp = footprints[k];
           for (let it = 0; it < fp.length; it++) {
             const t = Y.map[fp[it]];
             if (t && Y.fg[t] === v && !bins[t]++) seen.push(t);
@@ -144896,12 +144900,12 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         return [h, best];
       }
 
-      function repairContacts(p, Y, r, m, T, pass) {
-        const samples = T.miss.reduce((n, k) => n + p.footprints[k].length, 0);
+      function repairContacts(Y, r, m, T, pass) {
+        const samples = T.miss.reduce((n, k) => n + footprints[k].length, 0);
         if (samples > 32768 || T.extra.length > 2048) throw GENGA_LINE_LIMIT;
         const stride = r.width;
         const adj4 = [-stride, -1, 1, stride], adj8 = adj4.concat([-stride - 1, -stride + 1, stride - 1, stride + 1]);
-        const X = p.geo, busy = new Set();
+        const X = geo, busy = new Set();
         let edits = 0;
         const ok = i => i > stride + 1 && i < m.length - stride - 1 && !busy.has(i);
         function connectionCost(i, s) {
@@ -144956,7 +144960,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         }
         const ids = new Map();
         for (const j of T.miss) if (X.fg[j] && T.best[j]) {
-          for (const core of p.footprints[j]) {
+          for (const core of footprints[j]) {
             for (let d = -2; d <= 2; d++) for (let e = -2; e <= 2; e++) {
               const i = core + d * stride + e;
               if (m[i] && !ids.has(i)) ids.set(i, X.map[nearestSource(X, r, i, 1)[0]] || 0);
@@ -144997,7 +145001,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         const lost = T.miss.filter(k => !X.fg[k]).sort((a, b) => X.count[b] - X.count[a]);
         for (const k of lost) {
           const votes = new Map();
-          for (const i of p.footprints[k]) votes.set(i, (votes.get(i) || 0) + 1);
+          for (const i of footprints[k]) votes.set(i, (votes.get(i) || 0) + 1);
           const cand = [];
           for (const [i, n] of votes) {
             if (!ok(i)) continue;
@@ -145080,7 +145084,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
               q.splice(lo, 0, [j, next]);
             }
           }
-          for (let l = Y.first[k]; l >= 0; l = Y.next[l]) for (let i = Y.l[l]; i < Y.h[l]; i++) if (!m[i] && (m[i - 1] || m[i + 1] || m[i - stride] || m[i + stride])) {
+          for (let l = Y.first[k]; l >= 0; l = Y.next[l]) for (let i = Y.start[l]; i < Y.start[l + 1]; i++) if (!m[i] && (m[i - 1] || m[i + 1] || m[i - stride] || m[i + stride])) {
             if (Y.count[k] > 1200) {
               let near = false;
               for (let y = -3; y <= 3 && !near; y++) for (let x = -3; x <= 3; x++) if (Y.map[i + y * stride + x] === root) {
@@ -145126,7 +145130,7 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
           if (cells.length) tryPixelChange(cells, [], 1);
         }
         for (const k of T.low) {
-          const id = T.used[k], pts = p.footprints[k];
+          const id = T.used[k], pts = footprints[k];
           let u = T.vote[k];
           const seen = new Set();
           for (const i of pts) {
@@ -145154,8 +145158,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
             }
           }
           for (const k of Y.lines) for (let j = Y.first[k]; j >= 0; j = Y.next[j]) {
-            trimSpur(Y.l[j]);
-            if (Y.h[j] - Y.l[j] > 1) trimSpur(Y.h[j] - 1);
+            trimSpur(Y.start[j]);
+            if (Y.start[j + 1] - Y.start[j] > 1) trimSpur(Y.start[j + 1] - 1);
           }
         }
         return edits;
@@ -145234,60 +145238,61 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         };
       }
 
-      function paintRegions(p, r, m, y, v, word) {
-        const INK = pal[ink], f = field, geo = p.geo;
-        const far = Math.min(6, Math.ceil(3 / r.scale) + 1), h = r.width;
+      function paintRegions(r, regions, pairs, word) {
+        const far = Math.min(6, Math.ceil(3 / r.scale) + 1);
         const a = r.a / r.scale, b = r.b / r.scale, X = ox0 + r.dx, Y = oy0 + r.dy;
         const step = r.scale / Math.max(Math.abs(r.a), Math.abs(r.b));
-        for (let row = 0; row < r.height; row++) {
-          const x0 = ox0 + (row - Y) * b, y0 = oy0 + (row - Y) * a, j = row * h;
-          for (let x = 0; x < h; x++) {
-            const t = j + x;
-            if (m[t]) {
-              word[t] = INK;
+        for (let run = 0; run < regions.n; run++) {
+          const start = regions.start[run], end = regions.start[run + 1], region = regions.map[start];
+          if (regions.fg[region]) {
+            word.fill(pal[ink], start, end);
+            continue;
+          }
+          const owner = region ? pairs.mapped[region] : 0;
+          const row = Math.floor(start / r.width), j = row * r.width;
+          const x0 = ox0 + (row - Y) * b, y0 = oy0 + (row - Y) * a;
+          for (let t = start; t < end; t++) {
+            const u = x0 + (t - j - X) * a, w = y0 - (t - j - X) * b;
+            const ux = pixel(u), wy = pixel(w);
+            if (ux < 2 || ux >= W - 2 || wy < 2 || wy >= H - 2) {
+              t += Math.floor(Math.max(1 - ux, ux - W + 2, 1 - wy, wy - H + 2) * step);
               continue;
             }
-            const u = x0 + (x - X) * a, w = y0 - (x - X) * b;
-            const ux = pixel(u), wy = pixel(w);
-            if (ux < 2 || ux >= W - 2 || wy < 2 || wy >= H - 2) continue;
-            const i = wy * W + ux, dx = u - ux, ry = w - wy;
-            let c = f[i];
+            const i = wy * W + ux;
+            let c = field[i];
             const safe = flat[(wy >> 2) * stride + (ux >> 2)];
             if (safe >= 2) {
-              const n = Math.min(h - x, Math.ceil((4 * safe - 6) * step));
-              c = pal[c];
-              for (let j = 0; j < n; j++) word[t + j] = m[t + j] ? INK : c;
-              x += n - 1;
+              const stop = Math.min(end, t + Math.ceil((4 * safe - 6) * step));
+              if (c) word.fill(pal[c], t, stop);
+              t = stop - 1;
               continue;
             }
-            if (c !== ink && ((f[i - 1] !== c && f[i - 1] !== ink) || (f[i + 1] !== c && f[i + 1] !== ink)
-                || (f[i - W] !== c && f[i - W] !== ink) || (f[i + W] !== c && f[i + W] !== ink))) {
-              c = p.cut(i, Math.abs(dx), Math.abs(ry), dx < 0 ? -1 : 1, ry < 0 ? -W : W);
+            if (c !== ink && ((field[i - 1] !== c && field[i - 1] !== ink) || (field[i + 1] !== c && field[i + 1] !== ink)
+                || (field[i - W] !== c && field[i - W] !== ink) || (field[i + W] !== c && field[i + W] !== ink))) {
+              const dx = u - ux, ry = w - wy;
+              c = sampleEdge(i, Math.abs(dx), Math.abs(ry), dx < 0 ? -1 : 1, ry < 0 ? -W : W);
             }
-            const to = y.map[t], owner = to ? v.mapped[to] : 0;
             if (owner !== undefined && geo.map[i] !== owner) {
               const [pick, dist] = nearestSource(geo, r, t, 0, owner, 2);
-              if (dist <= 6.25) c = f[pick];
+              if (dist <= 6.25) c = field[pick];
             }
             if (c === ink) {
               const pick = nearestSource(geo, r, t, 0, -1, far)[0];
-              c = pick < 0 ? 0 : f[pick];
+              c = pick < 0 ? 0 : field[pick];
             }
             word[t] = pal[c];
           }
         }
       }
 
-      const areas = labelRegions(src, regionStorage(size), W, H);
+      const areas = labelRegions(src, new Uint16Array(size), W, H);
       const { map, fg, count } = areas;
       const probes = count.map((v, k) => k ? sampleRegion(areas, k, 1024) : []);
       const model = buildCenterlines(src, active, areas);
-      const p = {
-        geo: { map, fg, count, probes }, model,
-        points: new Float64Array(model.path.length),
-        footprints: probes.map(pts => new Int32Array(pts.length)),
-        cut: paletteEdgeSampler(field, colors.map(c => Math.hypot(...c)), distance)
-      };
+      const geo = { map, fg, count, probes };
+      const points = new Float64Array(model.path.length);
+      const footprints = probes.map(pts => new Int32Array(pts.length));
+      const sampleEdge = paletteEdgeSampler(field, colors.map(c => Math.hypot(...c)), distance);
       const stride = W >> 2, packed = new Uint32Array(field.buffer);
       const flat = new Uint8Array(stride * (H >> 2));
       for (let y = 1; y < (H >> 2) - 1; y++) for (let x = 1; x < stride - 1; x++) {
@@ -145300,41 +145305,34 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
       for (let j = flat.length - stride - 2; j > stride; j--) if (flat[j] > 1) {
         flat[j] = Math.min(flat[j], 1 + Math.min(flat[j + 1], flat[j + stride - 1], flat[j + stride], flat[j + stride + 1]));
       }
-      let frame = null;
+      let frame;
       return function renderLines(r) {
-        const { width, height } = r,
-          size = width * height;
-        if (!frame || frame.width !== width || frame.height !== height) {
-          const image = new ImageData(width, height);
-          frame = {
-            width,
-            height,
-            image,
-            word: new Uint32Array(image.data.buffer),
-            mask: new Uint8Array(size),
-            buffer: regionStorage(size)
-          };
+        const { width, height } = r, size = width * height;
+        if (!frame || frame.mask.length < size) {
+          frame = { pixels: new Uint8ClampedArray(size * 4), mask: new Uint8Array(size), map: new Uint16Array(size) };
+        } else {
+          frame.pixels.fill(0, 0, size * 4);
+          frame.mask.fill(0, 0, size);
         }
-        const { image, word, mask, buffer } = frame;
-        word.fill(0);
-        mask.fill(0);
-        for (let k = 1; k < p.footprints.length; k++) {
-          const fp = p.footprints[k], points = p.geo.probes[k];
-          for (let i = 0; i < fp.length; i++) fp[i] = projectPixel(r, points[i]);
+        const mask = frame.mask.subarray(0, size), labels = frame.map.subarray(0, size);
+        const word = new Uint32Array(frame.pixels.buffer, 0, size);
+        for (let k = 1; k < footprints.length; k++) {
+          const fp = footprints[k], pts = probes[k];
+          for (let i = 0; i < fp.length; i++) fp[i] = projectPixel(r, pts[i]);
         }
-        rasterizeLines(p.model, r, mask, p.points);
+        rasterizeLines(model, r, mask, points);
         for (let pass = 0;; pass++) {
-          const areas = labelRegions(mask, buffer, width, height), pairs = matchRegions(p, areas);
-          if (pass === 2 || !(pairs.miss.length || pairs.extra.length || pairs.low.length) || !repairContacts(p, areas, r, mask, pairs, pass)) {
-            paintRegions(p, r, mask, areas, pairs, word);
-            return image;
+          const areas = labelRegions(mask, labels, width, height), pairs = matchRegions(areas);
+          if (pass === 2 || !(pairs.miss.length || pairs.extra.length || pairs.low.length) || !repairContacts(areas, r, mask, pairs, pass)) {
+            paintRegions(r, areas, pairs, word);
+            return new ImageData(frame.pixels.subarray(0, size * 4), width, height);
           }
         }
       };
     }
 
     // ## SECTION: Animation selection compositing
-    function gengaSelCompositeFrom(sel, readback) {
+    function gengaSelCompositeFrom(sel, readback, surface) {
       if (!gengaSelLifted(sel)) {
         console.warn('[genga] gengaSelCompositeFrom on a non-lifted selection — caller must gate on gengaSelLifted()');
         return null;
@@ -145361,9 +145359,8 @@ Project	WebCooperationUploadToken	3	0	0	2	0	\N	\N
         return entry.canvas;
       }
       const pw = sel.base ? sel.base.width : sel.patchCrop.pw, ph = sel.base ? sel.base.height : sel.patchCrop.ph;
-      const c = readback ? createReadbackCanvas() : document.createElement('canvas');
-      c.width = pw;
-      c.height = ph;
+      const c = surface || (readback ? createReadbackCanvas() : document.createElement('canvas'));
+      gengaSizeCanvas(c, pw, ph);
       const crop = gengaSelPatchCrop(sel, readback);
       const quad = gengaResolveQuad(sel);
       if (state.genga.keepLineWidth && !sel.base && (readback || (!canvasPointerSession('genga-transform') && !tfqScrubHost.state))
